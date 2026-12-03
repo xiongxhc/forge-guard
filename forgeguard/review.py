@@ -264,7 +264,10 @@ def run_codex(prompt: str, model: str) -> dict:
             verdict = json.loads(text)
         except json.JSONDecodeError as e:
             raise RuntimeError(f"unparseable codex output: {text[:200]}") from e
-        if (verdict["verdict"] == "issues") != bool(verdict["issues"]):
+        # The prompt allows "clean" with low notes and "issues" for missing tests
+        # alone; only a clean verdict that lists a high/medium issue contradicts itself.
+        if verdict["verdict"] == "clean" and any(
+                i["severity"] != "low" for i in verdict["issues"]):
             raise RuntimeError("inconsistent codex verdict and issues")
         return verdict
 

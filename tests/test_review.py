@@ -173,21 +173,36 @@ def test_run_codex_timeout_and_nonzero_exit_are_review_failures():
         with pytest.raises(RuntimeError, match="codex exited 2: network failed"):
             review.run_codex("x", "gpt-5.6-sol")
 
-@pytest.mark.parametrize("verdict,issues", [
-    ("clean", [{"severity": "high", "file": "app.py", "note": "breaks"}]),
-    ("issues", []),
-])
-def test_run_codex_rejects_semantically_inconsistent_verdict(verdict, issues):
-    inconsistent = json.dumps({"verdict": verdict, "summary": "ok",
-                               "issues": issues, "tests_opinion": "fine"})
+def _codex_answering(verdict, issues):
+    answer = json.dumps({"verdict": verdict, "summary": "ok",
+                         "issues": issues, "tests_opinion": "fine"})
 
     def fake_run(cmd, **kwargs):
-        Path(cmd[cmd.index("--output-last-message") + 1]).write_text(inconsistent)
+        Path(cmd[cmd.index("--output-last-message") + 1]).write_text(answer)
         return _proc("")
 
-    with patch("forgeguard.review.subprocess.run", side_effect=fake_run):
+    return patch("forgeguard.review.subprocess.run", side_effect=fake_run)
+
+LOW = {"severity": "low", "file": "app.py", "note": "stale comment misleads"}
+
+@pytest.mark.parametrize("issues", [
+    [{"severity": "high", "file": "app.py", "note": "breaks"}],
+    [LOW, {"severity": "medium", "file": "app.py", "note": "drops rows"}],
+])
+def test_run_codex_rejects_clean_verdict_that_lists_a_real_issue(issues):
+    with _codex_answering("clean", issues):
         with pytest.raises(RuntimeError, match="inconsistent codex verdict"):
             review.run_codex("x", "gpt-5.6-sol")
+
+@pytest.mark.parametrize("verdict,issues", [
+    ("clean", [LOW]),      # low notes do not block a clean verdict
+    ("issues", []),        # feature change without tests, nothing else to list
+    ("issues", [LOW]),
+])
+def test_run_codex_accepts_every_verdict_the_prompt_allows(verdict, issues):
+    with _codex_answering(verdict, issues):
+        assert review.run_codex("x", "gpt-5.6-sol") == {
+            "verdict": verdict, "summary": "ok", "issues": issues, "tests_opinion": "fine"}
 
 def _two_mrs():
     responses.get(f"{API}/merge_requests", json=[
