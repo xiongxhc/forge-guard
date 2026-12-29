@@ -313,6 +313,132 @@ def _render_note(v: dict) -> str:
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_"]
     return "\n".join(lines)
 
+def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
+             sha: str, verdict: dict, bots: list[GitLab]) -> None:
+    pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
+    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict), cfg), bots)
+    if verdict["verdict"] == "clean":
+        try:
+            gl.post(f"/projects/{pid}/merge_requests/{iid}/approve")
+        except GitLabError:
+            pass
+        title = f"✅ Approved: {mr['title']}"
+    else:
+        n = len(verdict.get("issues", []))
+        title = f"📝 Review: {mr['title']} — {n} issue(s)"
+    feishu.notify_post(
+        title,
+        [[{"tag": "text", "text": rewrite_gitlab_links(verdict["summary"], cfg)}],
+         [{"tag": "text", "text": "MR: "},
+          {"tag": "a", "text": f"!{iid}", "href": rebase_url(mr["web_url"], cfg.gitlab_url)}],
+         [{"tag": "text", "text": "head commit: "},
+          {"tag": "a", "text": sha[:8],
+           "href": rebase_url(f"{project['web_url']}/-/commit/{sha}", cfg.gitlab_url)}],
+         [{"tag": "text", "text": f"review by {cfg.review_model}"}]]
+        + ([[{"tag": "text", "text": cfg.footer}]] if cfg.footer else []),
+        at_gitlab_user=author)
+    state.set_cursor(f"reviewed:{pid}:{iid}", sha)
+    state.drop_cursor(f"verdict:{pid}:{iid}")
+    if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
+        feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
+                      f"add to forge-guard-usermap.json to enable @mentions")
+
+def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
+               bots: list[GitLab]) -> str:
+    pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
+    changes = gl.get(f"/projects/{pid}/merge_requests/{iid}/changes")
+    files = changes.get("changes", [])
+    diff = "\n".join(c.get("diff", "") for c in files)
+    # Truncation is only what GitLab itself marks (changes_count
+    # "N+" / overflow); that payload is a fragment, not the MR, so
+    # it is never reviewed. A blank per-file diff alone is normal —
+    # binary, collapsed-generated, or moved files.
+    partial = (str(changes.get("changes_count", "")).endswith("+")
+               or bool(changes.get("overflow")))
+    coverage = f"{sum(1 for c in files if c.get('diff'))} of {len(files)}"
+    mr_url = rebase_url(mr["web_url"], cfg.gitlab_url)
+    full = cfg.full_review_label in (mr.get("labels") or [])
+    cap = cfg.diff_cap_full if full else cfg.diff_cap_bytes
+    size = len(diff.encode())
+    if partial or size > cap:
+        if partial:
+            # A review of a truncated payload reads like a verdict on the
+            # MR; don't produce one. Only an already-posted review note
+            # is rewritten so a stale verdict doesn't stand.
+            _replace_note(gl, pid, iid, f"{MARKER}\nMR not reviewed: GitLab truncated "
+                          f"the diff (content for {coverage} changed files) — too "
+                          f"large for the API to serve in full.", bots)
+            if state.flag_once(f"skiplarge:{pid}:{iid}"):
+                feishu.notify_post(
+                    f"⚠️ Review skipped: {mr['title']} — GitLab truncated the diff",
+                    [[{"tag": "text", "text": "MR: "},
+                      {"tag": "a", "text": f"!{iid}", "href": mr_url}],
+                     [{"tag": "text", "text":
+                       f"GitLab returned diff content for only {coverage} changed "
+                       f"files, so no auto-review was run."}],
+                     [{"tag": "text", "text":
+                       "How to get it reviewed: GitLab's API can't serve this diff "
+                       "in full, so the full-review label won't help — split the MR "
+                       "into smaller MRs (e.g. code separate from generated docs/"
+                       ".planning), each well under the current file count. Every "
+                       "smaller MR is reviewed on its next push."}]],
+                    at_gitlab_user=mr["author"]["username"])
+        elif full:
+            _upsert_note(gl, pid, iid, f"{MARKER}\nMR too large for auto-review "
+                         f"even with `{cfg.full_review_label}` ({size} bytes > "
+                         f"{cap} hard cap).", bots)
+        else:
+            _upsert_note(gl, pid, iid, f"{MARKER}\nMR too large for auto-review "
+                         f"({size} bytes > {cap} cap). Add the label "
+                         f"`{cfg.full_review_label}` to request a full review "
+                         f"anyway (up to {cfg.diff_cap_full} bytes).", bots)
+            # Alert once per MR, not per push: the note carries the
+            # instructions; a labelled MR takes the review path.
+            if state.flag_once(f"skiplarge:{pid}:{iid}"):
+                feishu.notify_post(
+                    f"⚠️ Review skipped: {mr['title']} — diff {size // 1000} KB "
+                    f"> {cap // 1000} KB cap",
+                    [[{"tag": "text", "text": "MR: "},
+                      {"tag": "a", "text": f"!{iid}", "href": mr_url}],
+                     [{"tag": "text", "text":
+                       f"How to get it reviewed: open the MR → Labels (right "
+                       f"sidebar) → add `{cfg.full_review_label}`. forge-guard "
+                       f"reviews it on the next tick and on every later "
+                       f"push, up to {cfg.diff_cap_full // 1000} KB. Above that, "
+                       f"split the MR."}]],
+                    at_gitlab_user=mr["author"]["username"])
+        state.set_cursor(f"reviewed:{pid}:{iid}", sha)
+        return "skipped_large"
+    # A finished review is kept until its note and chat message are out, so a
+    # failed post is retried without paying for the same review again.
+    verdict_key = f"verdict:{pid}:{iid}"
+    saved = json.loads(state.get_cursor(verdict_key) or "{}")
+    if saved.get("sha") == sha:
+        v = saved["verdict"]
+    else:
+        # The diff spends the same budget: a big (labelled) diff
+        # leaves less room for file content, so the total prompt
+        # stays bounded instead of stacking both caps.
+        context = (_build_context(
+            gl, pid, sha, files, max(0, cfg.context_cap_bytes - size),
+            brief=load_brief(cfg, project["path_with_namespace"]))
+            if cfg.review_mode == "files" else "")
+        v = run_reviewer(PROMPT.format(
+            title=mr["title"], target=mr["target_branch"],
+            description=mr.get("description") or "",
+            context=context, diff=diff), cfg)
+        _clear_unknown_limit(state, cfg)
+        if v["verdict"] != "clean" and v.get("issues"):
+            v = run_reviewer(SKEPTIC_PROMPT.format(
+                issues=json.dumps(v["issues"], ensure_ascii=False),
+                context=context, diff=diff), cfg)
+            _clear_unknown_limit(state, cfg)
+        state.set_cursor(verdict_key, json.dumps({"sha": sha, "verdict": v}))
+    _publish(gl, state, feishu, cfg, project, mr, sha, v, bots)
+    if cfg.review_provider == "claude":
+        _warn_near_limit(state, feishu, cfg)
+    return "reviewed"
+
 def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                     cursor_key: str = "mr_updated_after",
                     bots: list[GitLab] | None = None) -> dict:
@@ -336,129 +462,8 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                 project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
                 if project["path_with_namespace"] in cfg.exclude:
                     continue
-                if state.get_cursor(f"reviewed:{pid}:{iid}") == sha:
-                    max_updated = max(max_updated, mr["updated_at"])
-                    continue
-                changes = gl.get(f"/projects/{pid}/merge_requests/{iid}/changes")
-                files = changes.get("changes", [])
-                diff = "\n".join(c.get("diff", "") for c in files)
-                # Truncation is only what GitLab itself marks (changes_count
-                # "N+" / overflow); that payload is a fragment, not the MR, so
-                # it is never reviewed. A blank per-file diff alone is normal —
-                # binary, collapsed-generated, or moved files.
-                partial = (str(changes.get("changes_count", "")).endswith("+")
-                           or bool(changes.get("overflow")))
-                coverage = f"{sum(1 for c in files if c.get('diff'))} of {len(files)}"
-                mr_url = rebase_url(mr["web_url"], cfg.gitlab_url)
-                commit_url = rebase_url(f"{project['web_url']}/-/commit/{sha}", cfg.gitlab_url)
-                full = cfg.full_review_label in (mr.get("labels") or [])
-                cap = cfg.diff_cap_full if full else cfg.diff_cap_bytes
-                if partial:
-                    # A review of a truncated payload reads like a verdict on the
-                    # MR; don't produce one. Only an already-posted review note
-                    # is rewritten so a stale verdict doesn't stand.
-                    _replace_note(gl, pid, iid, f"{MARKER}\nMR not reviewed: GitLab truncated "
-                                  f"the diff (content for {coverage} changed files) — too "
-                                  f"large for the API to serve in full.", bots)
-                    if state.flag_once(f"skiplarge:{pid}:{iid}"):
-                        feishu.notify_post(
-                            f"⚠️ Review skipped: {mr['title']} — GitLab truncated the diff",
-                            [[{"tag": "text", "text": "MR: "},
-                              {"tag": "a", "text": f"!{iid}", "href": mr_url}],
-                             [{"tag": "text", "text":
-                               f"GitLab returned diff content for only {coverage} changed "
-                               f"files, so no auto-review was run."}],
-                             [{"tag": "text", "text":
-                               "How to get it reviewed: GitLab's API can't serve this diff "
-                               "in full, so the full-review label won't help — split the MR "
-                               "into smaller MRs (e.g. code separate from generated docs/"
-                               ".planning), each well under the current file count. Every "
-                               "smaller MR is reviewed on its next push."}]],
-                            at_gitlab_user=mr["author"]["username"])
-                    out["skipped_large"] += 1
-                elif (size := len(diff.encode())) > cap:
-                    if full:
-                        _upsert_note(gl, pid, iid, f"{MARKER}\nMR too large for auto-review "
-                                     f"even with `{cfg.full_review_label}` ({size} bytes > "
-                                     f"{cap} hard cap).", bots)
-                    else:
-                        _upsert_note(gl, pid, iid, f"{MARKER}\nMR too large for auto-review "
-                                     f"({size} bytes > {cap} cap). Add the label "
-                                     f"`{cfg.full_review_label}` to request a full review "
-                                     f"anyway (up to {cfg.diff_cap_full} bytes).", bots)
-                        # Alert once per MR, not per push: the note carries the
-                        # instructions; a labelled MR takes the review path.
-                        if state.flag_once(f"skiplarge:{pid}:{iid}"):
-                            feishu.notify_post(
-                                f"⚠️ Review skipped: {mr['title']} — diff {size // 1000} KB "
-                                f"> {cap // 1000} KB cap",
-                                [[{"tag": "text", "text": "MR: "},
-                                  {"tag": "a", "text": f"!{iid}", "href": mr_url}],
-                                 [{"tag": "text", "text":
-                                   f"How to get it reviewed: open the MR → Labels (right "
-                                   f"sidebar) → add `{cfg.full_review_label}`. forge-guard "
-                                   f"reviews it on the next tick and on every later "
-                                   f"push, up to {cfg.diff_cap_full // 1000} KB. Above that, "
-                                   f"split the MR."}]],
-                                at_gitlab_user=mr["author"]["username"])
-                    out["skipped_large"] += 1
-                else:
-                    # A finished review is kept until its note and chat message are out, so a
-                    # failed post is retried without paying for the same review again.
-                    verdict_key = f"verdict:{pid}:{iid}"
-                    saved = json.loads(state.get_cursor(verdict_key) or "{}")
-                    if saved.get("sha") == sha:
-                        v = saved["verdict"]
-                    else:
-                        # The diff spends the same budget: a big (labelled) diff
-                        # leaves less room for file content, so the total prompt
-                        # stays bounded instead of stacking both caps.
-                        budget = max(0, cfg.context_cap_bytes - len(diff.encode()))
-                        context = (_build_context(
-                            gl, pid, sha, files, budget,
-                            brief=load_brief(cfg, project["path_with_namespace"]))
-                            if cfg.review_mode == "files" else "")
-                        v = run_reviewer(PROMPT.format(
-                            title=mr["title"], target=mr["target_branch"],
-                            description=mr.get("description") or "",
-                            context=context, diff=diff), cfg)
-                        _clear_unknown_limit(state, cfg)
-                        if v["verdict"] != "clean" and v.get("issues"):
-                            v = run_reviewer(SKEPTIC_PROMPT.format(
-                                issues=json.dumps(v["issues"], ensure_ascii=False),
-                                context=context, diff=diff), cfg)
-                            _clear_unknown_limit(state, cfg)
-                        state.set_cursor(verdict_key, json.dumps({"sha": sha, "verdict": v}))
-                    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(v), cfg), bots)
-                    if v["verdict"] == "clean":
-                        try:
-                            gl.post(f"/projects/{pid}/merge_requests/{iid}/approve")
-                        except GitLabError:
-                            pass
-                    author = mr["author"]["username"]
-                    if v["verdict"] == "clean":
-                        title = f"✅ Approved: {mr['title']}"
-                    else:
-                        n = len(v.get("issues", []))
-                        title = f"📝 Review: {mr['title']} — {n} issue(s)"
-                    feishu.notify_post(
-                        title,
-                        [[{"tag": "text", "text": rewrite_gitlab_links(v["summary"], cfg)}],
-                         [{"tag": "text", "text": "MR: "},
-                          {"tag": "a", "text": f"!{iid}", "href": mr_url}],
-                         [{"tag": "text", "text": "head commit: "},
-                          {"tag": "a", "text": sha[:8], "href": commit_url}],
-                         [{"tag": "text", "text": f"review by {cfg.review_model}"}]]
-                        + ([[{"tag": "text", "text": cfg.footer}]] if cfg.footer else []),
-                        at_gitlab_user=author)
-                    if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
-                        feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
-                                      f"add to forge-guard-usermap.json to enable @mentions")
-                    state.drop_cursor(verdict_key)
-                    out["reviewed"] += 1
-                    if cfg.review_provider == "claude":
-                        _warn_near_limit(state, feishu, cfg)
-                state.set_cursor(f"reviewed:{pid}:{iid}", sha)
+                if state.get_cursor(f"reviewed:{pid}:{iid}") != sha:
+                    out[_review_mr(gl, state, feishu, cfg, project, mr, bots)] += 1
                 max_updated = max(max_updated, mr["updated_at"])
             except ReviewLimit as e:
                 # Every further call this tick would fail the same way; stop
