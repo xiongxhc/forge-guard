@@ -1,5 +1,6 @@
 from __future__ import annotations
-import sys
+import fcntl, os, sys
+from contextlib import contextmanager
 from .config import Config, load_config
 from .feishu import Feishu
 from .gitlab import GitLab, GitLabError, rebase_url
@@ -86,6 +87,15 @@ def run_sweep(gl: GitLab, state: State, feishu, cfg: Config,
         state.save(cfg.state_path)
     return out
 
+@contextmanager
+def _state_lock(path: str):
+    # Sweep and review read the state once and write it back whole: without taking turns,
+    # the later one erases what the other recorded meanwhile.
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    with open(f"{path}.lock", "w") as f:
+        fcntl.flock(f, fcntl.LOCK_EX)
+        yield
+
 def main(argv=None) -> int:
     args = argv if argv is not None else sys.argv[1:]
     if not args or args[0] not in {"sweep", "review", "brief", "inject-gate"}:
@@ -96,9 +106,15 @@ def main(argv=None) -> int:
               "in docs/quality-gate-setup.md", file=sys.stderr)
         return 2
     cfg = load_config()
+    if args[0] == "brief":  # does not write the state
+        return _run(args[0], cfg)
+    with _state_lock(cfg.state_path):
+        return _run(args[0], cfg)
+
+def _run(command: str, cfg: Config) -> int:
     state = State.load(cfg.state_path)
     clients = [GitLab(cfg)] + [GitLab(cfg, token=t) for t in cfg.extra_tokens]
-    if args[0] == "sweep":
+    if command == "sweep":
         feishu, seen = Feishu(cfg), set()
         total = {"projects": 0, "protected": 0, "force_push": 0, "unmr": 0, "errors": 0}
         for gl in clients:
@@ -106,7 +122,7 @@ def main(argv=None) -> int:
                 total[k] += v
         print(total)
         return 0
-    if args[0] == "brief":
+    if command == "brief":
         from .brief import run_brief_sweep
         seen: set[int] = set()
         total = {"projects": 0, "generated": 0, "fresh": 0, "failed": 0}
@@ -115,7 +131,7 @@ def main(argv=None) -> int:
                 total[k] += v
         print(total)
         return 0
-    if args[0] == "review":
+    if command == "review":
         from .review import deliver_waiting, run_review_tick
         feishu = Feishu(cfg)
         total = {"reviewed": 0, "skipped_large": 0,

@@ -296,10 +296,10 @@ reviewer login, and trusted network/CA configuration.
 Your deployment owns uptime monitoring, summary/freshness checks, backups of
 `FORGEGUARD_STATE`, upgrades/rollback, network recovery and restart policy.
 Host recovery or VPN agents are supplied separately. The sweep and
-review share one state file; serialize jobs that write it (including manual runs)
-with an operator-owned scheduler or cross-job lock. The example timers do not
-provide that cross-job lock. Back up state only while writers are stopped, and
-restore it before resuming schedules; deleting state loses cursors/deduplication.
+review share one state file and take turns on it, manual runs included: each holds
+a lock on `<state file>.lock` while it runs, and the other waits. Back up state only
+while no job runs, and restore it before resuming schedules; deleting state loses
+cursors/deduplication.
 
 ## Limitations
 
