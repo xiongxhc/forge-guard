@@ -295,6 +295,11 @@ def _warn_near_limit(state: State, feishu, cfg: Config) -> None:
                       f"usage limit — it resets at {fmt_reset(resets)}. If it hits 100%, "
                       f"reviews pause and resume automatically after the reset.")
 
+def _no_commands(text: str) -> str:
+    # GitLab runs a line of a note that starts with "/" as a command, with the rights of the
+    # account that posts. Parts of a note are written by the model, which reads untrusted text.
+    return re.sub(r"(^|[\r\n])(\s*)/", r"\1\2\\/", text)
+
 def _replace_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) -> bool:
     # Only its author may edit a note, and overlapping token views let any of our
     # bots pick up an MR: the bot that wrote the note edits it.
@@ -308,7 +313,8 @@ def _replace_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab])
                     unknown = e
                     continue
                 if mine:
-                    bot.put(f"/projects/{pid}/merge_requests/{iid}/notes/{note['id']}", body=body)
+                    bot.put(f"/projects/{pid}/merge_requests/{iid}/notes/{note['id']}",
+                            body=_no_commands(body))
                     return True
             if unknown:
                 raise unknown
@@ -316,7 +322,7 @@ def _replace_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab])
 
 def _upsert_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) -> None:
     if not _replace_note(gl, pid, iid, body, bots):
-        gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=body)
+        gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=_no_commands(body))
 
 def _render_note(v: dict, sha: str) -> str:
     lines = [MARKER, f"**forge-guard review — {v['verdict']}**", "", v["summary"], ""]
