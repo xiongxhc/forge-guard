@@ -1677,20 +1677,30 @@ class PickyFeishu(FakeFeishu):
 @pytest.mark.parametrize("others", [[6], [6, 7, 8]])          # told one by one, or in one list
 @responses.activate
 def test_refused_alert_neither_ends_the_run_nor_hides_the_others(tmp_path, others):
-    cfg, st, _ = _scan(tmp_path)
-    fk, merged = PickyFeishu(), [_merged(i) for i in [5] + others]
-    _listed(merged=merged); _serve(5); _serve(9)
+    cfg, st, _ = _scan(tmp_path); fk = PickyFeishu()
+    _listed(merged=[_merged(i) for i in [5] + others]); _serve(5)
     for i in others:
         responses.get(f"{API}/projects/7/merge_requests/{i}/changes", status=404)
-    with patch("forgeguard.review.run_claude", side_effect=RuntimeError("timed out")) as model:
-        outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(3)]
-    assert _titles(fk) == [f"⚠️ Merged without review: mr {i}" for i in others]
-    assert model.call_count == 1 and [o["failed"] for o in outs] == [1, 1, 1]
-    assert st.get_cursor("mr_updated_after:merged") == BASELINE
-    newest = "2026-08-08T13:00:00Z"                            # but not for ever
-    responses.remove("GET", f"{API}/merge_requests"); _listed(merged=[_merged(9, at=newest)] + merged)
-    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+    with patch("forgeguard.review.run_claude", side_effect=RuntimeError("timed out")):
         run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert _titles(fk) == [f"⚠️ Merged without review: {t}" for t in ["!5"] + [f"mr {i}" for i in others]]
+    assert "/merge_requests/5" in str(fk.posts[0]) and "timed out" in str(fk.posts[0])
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@responses.activate
+def test_alert_waits_for_the_chat_however_old_the_merge_is(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    newest = "2026-08-09T12:00:00Z"
+    st.set_cursor("reviewed:7:6", "head1")
+    _listed(merged=[_merged(6, at=newest), _merged(5)]); _serve(5)
+    works, fk.notify_post = fk.notify_post, Mock(side_effect=RuntimeError("feishu is down"))
+    with patch("forgeguard.review.run_claude", side_effect=RuntimeError("timed out")) as model:
+        for _ in range(3):
+            assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+        assert st.get_cursor("mr_updated_after:merged") == BASELINE
+        fk.notify_post = works
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert model.call_count == 1 and _titles(fk) == ["⚠️ Merged without review: mr 5"]
     assert st.get_cursor("mr_updated_after:merged") == newest
 
 @pytest.mark.parametrize("author, reviewed, writes", [
@@ -1778,3 +1788,13 @@ def test_merge_listed_twice_is_reported_once(tmp_path):
     _listed(merged=[_merged(), _merged()]); _serve(5, diff="x" * 400_000)
     assert run_review_tick(GitLab(cfg), st, fk, cfg)["merged_unreviewed"] == 1
     assert _titles(fk) == ["⚠️ Merged without review: mr 5"]
+
+@responses.activate
+def test_finished_review_is_posted_although_the_change_is_gone(tmp_path):
+    cfg, st, fk = _waiting_review(tmp_path)
+    st.set_cursor("mr_updated_after:merged", BASELINE)
+    _listed(merged=[_merged()]); responses.get(CHANGES, status=404); _serve(5)
+    with patch("forgeguard.review.run_reviewer") as model:
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    model.assert_not_called()
+    assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, 1 issue(s)"]

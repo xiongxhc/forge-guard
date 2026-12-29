@@ -399,6 +399,9 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:
     pid, iid = mr["project_id"], mr["iid"]
+    if v := _finished(state, pid, iid, mr["sha"]):  # needs no look at the change any more
+        _publish(gl, state, feishu, cfg, project, mr, mr["sha"], v, bots)
+        return "reviewed"
     changes = gl.get(f"/projects/{pid}/merge_requests/{iid}/changes")
     sha = changes.get("sha") or mr["sha"]  # someone may have pushed since the MR was listed
     if state.get_cursor(f"reviewed:{pid}:{iid}") == sha:
@@ -695,23 +698,18 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if reason in ("truncated", "too large"):
             reason = f"the diff is {reason}"
         out["merged_unreviewed"] += 1
-        fresh[key] = {**mr, "_reason": reason, "_recent": recent,
+        fresh[key] = {**mr, "_reason": reason,
                       "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0")}
 
-    def tell(mrs: dict[str, dict], title: str, lines: list, user: str | None = None) -> bool:
+    def tell(keys, title: str, lines: list, user: str | None = None) -> Exception | None:
         # Flagged only once the chat has taken it. A failed message must not end the run.
-        nonlocal held
         try:
-            feishu.notify_post(title, lines, at_gitlab_user=user, once=" ".join(mrs))
+            feishu.notify_post(title, lines, at_gitlab_user=user, once=" ".join(keys))
         except (RuntimeError, requests.RequestException) as e:
-            if isinstance(e, RuntimeError) and len(mrs) > 1:
-                return False  # refused, perhaps because of one of them
-            out["failed"] += 1
-            held = held or any(mr["_recent"] for mr in mrs.values())
-        else:
-            for key in mrs:
-                state.flag_once(key)
-        return True
+            return e
+        for key in keys:
+            state.flag_once(key)
+        return None
 
     if len(fresh) > 3:
         rows = []
@@ -730,17 +728,23 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if len(fresh) > 15:
             rows.append([{"tag": "text",
                           "text": f"…and {len(fresh) - 15} more"}])
-        if tell(fresh, f"⚠️ Merged without review: {len(fresh)} MRs", rows):
+        error = tell(fresh, f"⚠️ Merged without review: {len(fresh)} MRs", rows)
+        if not isinstance(error, RuntimeError):  # told, or out of reach: the same list next time
+            out["failed"] += error is not None
+            held = held or error is not None
             fresh = {}
     for key, mr in fresh.items():
-        tell({key: mr}, f"⚠️ Merged without review: {mr['title']}",
-             [[{"tag": "text", "text": "MR: "},
-               {"tag": "a", "text": f"!{mr['iid']}",
-                "href": rebase_url(mr["web_url"], cfg.gitlab_url)}],
-              [{"tag": "text", "text":
-                f"Merged {mr['_merge_time']} into {mr['target_branch']}. "
-                f"No recorded ForgeGuard review for head {mr['sha'][:8]}"
-                + (f": {mr['_reason']}." if mr["_reason"] else ".")}]],
-             mr["author"]["username"])
+        lines = [[{"tag": "text", "text": "MR: "},
+                  {"tag": "a", "text": f"!{mr['iid']}",
+                   "href": rebase_url(mr["web_url"], cfg.gitlab_url)}],
+                 [{"tag": "text", "text":
+                   f"Merged {mr['_merge_time']} into {mr['target_branch']}. "
+                   f"No recorded ForgeGuard review for head {mr['sha'][:8]}"
+                   + (f": {mr['_reason']}." if mr["_reason"] else ".")}]]
+        # The chat refuses some titles for good, so the second try does without.
+        if all(tell([key], f"⚠️ Merged without review: {title}", lines, mr["author"]["username"])
+               for title in (mr["title"], f"!{mr['iid']}")):
+            out["failed"] += 1
+            held = True
     if not held:
         state.set_cursor(merged_key, max_updated)
