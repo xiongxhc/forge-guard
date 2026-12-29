@@ -37,22 +37,30 @@ template.
   rules (`.forgeguard.md`, falling back to `CLAUDE.md`, fetched from the
   repo at that SHA), so the reviewer sees whole files and per-project
   conventions, not just hunks — posts a single upserted review note (edited
-  in place on re-review, never spammed), approves clean MRs (a visible signal
+  in place on re-review, never spammed) that names the commit it belongs to,
+  approves clean MRs at exactly that commit (a visible signal
   even though CE can't require it), and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
   positives before anything is posted. Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
-  not be posted is posted on the next tick, without another model call), and
+  not be posted is posted on the next tick, without another model call, also
+  when the MR was merged meanwhile), and
   an oversized MR fires one alert per MR (subsequent pushes only refresh the MR note) telling
-  the author how to opt into a full review by label, and when GitLab
+  the author how to opt into a full review by label, which needs no new push, and when GitLab
   truncates a large MR's diff (blank per-file diffs, `changes_count`
   "N+") no review is run at all — a review of a fragment reads like a
   verdict on the MR — only an alert and, if one exists, the stale review
   note rewritten to "not reviewed" — so a missing review is never
   mistaken for a clean one. MRs merged before the tick could review
-  their final head are flagged to Feishu as merged-without-review
+  their final head are reviewed after the merge, up to five per run
   (CE cannot require approvals, so fast merges skip the advisory
-  review; this makes the skip visible). The model subprocess runs with a
+  review): same note, no approval, and a Feishu message titled "Reviewed
+  after merge". Where that is not possible — the diff is too large or
+  truncated, can no longer be read, or the review failed — the author gets
+  one merged-without-review message with the reason. The state file keeps
+  apart, per MR version, what was reviewed, what is reviewed but still
+  waiting to be posted, and what was skipped on purpose and why; no entry
+  means nothing was done yet. The model subprocess runs with a
   credential-scrubbed environment (no `FORGEGUARD_*` or secret-shaped
   variables). Codex also runs without shell, multi-agent, web-search, or local
   image tools, so untrusted MR text cannot turn the reviewer into a host-file
@@ -75,12 +83,13 @@ to adapt it to Slack or plain webhooks.
 - For lane 3: the selected reviewer CLI logged in (`claude` by default, or
   `codex` when `FORGEGUARD_REVIEW_PROVIDER=codex`).
 
-Merged-without-review notifications apply only to MRs whose actual `merged_at`
-falls after the previous scan boundary. Comments or commit mentions on old merged
-MRs advance discovery without generating a fresh merge alert. Notifications include
-the merge date/time in UTC and report the absence of a recorded ForgeGuard review;
-they do not infer why a review was missed. Missing or invalid merge dates are not
-treated as new merges.
+Reviews after merge and merged-without-review notifications apply only to MRs whose
+actual `merged_at` falls after the previous scan boundary. Comments or commit mentions
+on old merged MRs advance discovery without generating a fresh merge alert.
+Notifications include the merge date/time in UTC and, when it is known, the reason why
+there is no review. When GitLab fails for a moment, the scan keeps its boundary and
+tries again, for up to a day per MR. Missing or invalid merge dates are not treated as
+new merges.
 
 ## Environment variables
 

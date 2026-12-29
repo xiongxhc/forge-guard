@@ -1,6 +1,6 @@
 from __future__ import annotations
 import json, os, re, shutil, subprocess, tempfile
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 import requests
@@ -73,6 +73,7 @@ release is verified. Pre-existing issues outside the diff remain out of scope.
 RULES_FILES = (".forgeguard.md", "CLAUDE.md")
 RULES_CAP = 16_000       # bytes of the rules file injected into the prompt
 FILE_CAP = 100_000       # per-file content cap in files mode
+MERGED_REVIEWS = 5       # reviews of already merged MRs per run
 
 def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     # Context is advisory: any fetch failure degrades the review to less
@@ -329,8 +330,11 @@ def _done(state: State, cfg: Config, mr: dict) -> bool:
 def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
              sha: str, verdict: dict, bots: list[GitLab]) -> None:
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
+    clean, n = verdict["verdict"] == "clean", len(verdict.get("issues", []))
     _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, sha), cfg), bots)
-    if verdict["verdict"] == "clean":
+    if mr.get("state") == "merged":
+        title = f"🔎 Reviewed after merge: {mr['title']}, " + ("no issues" if clean else f"{n} issue(s)")
+    elif clean:
         try:
             # GitLab refuses this when there is a newer version, which gets its own review.
             gl.post(f"/projects/{pid}/merge_requests/{iid}/approve", sha=sha)
@@ -338,8 +342,11 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
             pass
         title = f"✅ Approved: {mr['title']}"
     else:
-        n = len(verdict.get("issues", []))
         title = f"📝 Review: {mr['title']} — {n} issue(s)"
+    if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
+        feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
+                      f"add to forge-guard-usermap.json to enable @mentions")
+    # The message goes out last: a failure after it would send it again.
     feishu.notify_post(
         title,
         [[{"tag": "text", "text": rewrite_gitlab_links(verdict["summary"], cfg)}],
@@ -355,9 +362,6 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.drop_cursor(f"verdict:{pid}:{iid}")
     state.drop_cursor(f"skipped:{pid}:{iid}")
     state.save(cfg.state_path)  # a run that dies later must not post this again
-    if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
-        feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
-                      f"add to forge-guard-usermap.json to enable @mentions")
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:
@@ -378,7 +382,9 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     cap = cfg.diff_cap_full if full else cfg.diff_cap_bytes
     size = len(diff.encode())
     if partial or size > cap:
-        if partial:
+        if mr.get("state") == "merged":
+            pass  # too late for a label or a split; the merged scan tells the author
+        elif partial:
             # A review of a truncated payload reads like a verdict on the
             # MR; don't produce one. Only an already-posted review note
             # is rewritten so a stale verdict doesn't stand.
@@ -455,9 +461,9 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
         _render_note(v, sha)  # an incomplete answer fails here; once kept, it would fail for ever
         state.set_cursor(verdict_key, json.dumps({"sha": sha, "verdict": v}))
         state.save(cfg.state_path)
-    _publish(gl, state, feishu, cfg, project, mr, sha, v, bots)
     if cfg.review_provider == "claude":
         _warn_near_limit(state, feishu, cfg)
+    _publish(gl, state, feishu, cfg, project, mr, sha, v, bots)
     return "reviewed"
 
 def deliver_waiting(state: State, feishu, cfg: Config, bots: list[GitLab]) -> int:
@@ -472,7 +478,9 @@ def deliver_waiting(state: State, feishu, cfg: Config, bots: list[GitLab]) -> in
                 mr = gl.get(f"/projects/{pid}/merge_requests/{iid}")
                 project = gl.get(f"/projects/{pid}")
                 needless = (mr["state"] == "closed" or mr["sha"] != saved["sha"]
-                            or project["path_with_namespace"] in cfg.exclude)
+                            or project["path_with_namespace"] in cfg.exclude
+                            # the author was already told that there is no review
+                            or state.flagged(f"noreview:{pid}:{iid}:{saved['sha']}"))
                 if not needless:
                     _publish(gl, state, feishu, cfg, project, mr, saved["sha"],
                              saved["verdict"], bots)
@@ -504,6 +512,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
         state.set_cursor(f"{cursor_key}:merged", cursor)
     max_updated = cursor or ""
     projects: dict[int, dict] = {}
+    merged_reviews = MERGED_REVIEWS
     try:
         for i, mr in enumerate(mrs):
             pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
@@ -528,6 +537,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                                   f"{e.window.replace('_', '-')} "
                                   f"usage limit reached. Reviews resume at {when}; "
                                   f"{waiting} MR(s) waiting will be reviewed then.", cfg))
+                merged_reviews = 0
                 break
             except (RuntimeError, KeyError, GitLabError) as e:
                 out["failed"] += 1
@@ -542,7 +552,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                 continue
         if max_updated and out["failed"] == 0:
             state.set_cursor(cursor_key, max_updated)
-        _check_merged_without_review(gl, state, feishu, cfg, cursor_key, out)
+        _check_merged_without_review(gl, state, feishu, cfg, cursor_key, out, bots, merged_reviews)
     finally:
         state.save(cfg.state_path)
     return out
@@ -555,51 +565,86 @@ def _event_time(value) -> datetime | None:
         return None
 
 
+def _temporary(e: Exception) -> bool:
+    return isinstance(e, requests.RequestException) or (
+        isinstance(e, GitLabError) and (e.status == 429 or e.status >= 500))
+
 def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
-                                 cursor_key: str, out: dict) -> None:
+                                 cursor_key: str, out: dict, bots: list[GitLab],
+                                 budget: int) -> None:
     # Protection guarantees an MR, not a review of it: an author can merge
     # inside the tick window and the opened-state review never happens.
-    # Surface those merges; the first tick only sets a baseline.
+    # Review those merges now, or tell the author why there is no review;
+    # the first tick only sets a baseline.
     merged_key = f"{cursor_key}:merged"
     baseline = state.get_cursor(merged_key) or state.get_cursor(cursor_key)
     baseline_at = _event_time(baseline)
     if baseline_at is None:
         return
+    mrs = gl.get_all("/merge_requests", scope="all", state="merged", updated_after=baseline)
     max_updated = baseline
     max_updated_at = baseline_at
-    projects: dict[int, dict] = {}
-    fresh: list[dict] = []
-    fresh_keys: list[str] = []
-    for mr in gl.get_all("/merge_requests", scope="all", state="merged",
-                         updated_after=baseline):
-        pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
+    for mr in mrs:
         updated_at = _event_time(mr.get("updated_at"))
         if updated_at is not None and updated_at > max_updated_at:
             max_updated, max_updated_at = mr["updated_at"], updated_at
+    projects: dict[int, dict] = {}
+    fresh: list[dict] = []
+    fresh_keys: list[str] = []
+    held = False
+    for mr in mrs:
+        pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
         # A comment or commit mention can update a months-old merged MR.
-        # Advance discovery past it, but only alert on a merge in this window.
+        # Advance discovery past it, but only look at a merge in this window.
         merged_at = _event_time(mr.get("merged_at"))
         if merged_at is None or merged_at <= baseline_at:
             continue
         if not cfg.review_match(mr["target_branch"]):
             continue
+        key = f"noreview:{pid}:{iid}:{sha}"
+        if (state.get_cursor(f"reviewed:{pid}:{iid}") == sha
+                or state.flagged(key) or key in fresh_keys):
+            continue
+        verdict_key, reason = f"verdict:{pid}:{iid}", ""
+        waiting = state.get_cursor(verdict_key)
         try:
             project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
-        except GitLabError:
+            if project["path_with_namespace"] in cfg.exclude:
+                continue
+            if _skip_reason(state, cfg, mr) is None:
+                if not budget:
+                    held = True
+                    continue
+                if _review_mr(gl, state, feishu, cfg, project, mr, bots) == "reviewed":
+                    out["reviewed"] += 1
+                    budget -= 1
+                    continue
+        except ReviewLimit:
+            out["failed"] += 1
+            budget, held = 0, True
             continue
-        if project["path_with_namespace"] in cfg.exclude:
-            continue
-        if state.get_cursor(f"reviewed:{pid}:{iid}") == sha:
-            continue
+        except (RuntimeError, KeyError, requests.RequestException) as e:
+            # Finished in this run and only not posted: deliver_waiting tries every account.
+            finished = state.get_cursor(verdict_key) != waiting
+            if finished or not isinstance(e, (GitLabError, requests.RequestException)):
+                budget -= 1
+            # A failure that lasts must not hold the scan for ever: a day behind the newest
+            # merge it is reported instead.
+            if finished or (_temporary(e) and max_updated_at - merged_at < timedelta(days=1)):
+                out["failed"] += 1
+                held = True
+                continue
+            if pid not in projects:
+                continue
+            reason = rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)
         out["merged_unreviewed"] += 1
-        # Peek only: flags are set after the Feishu post succeeds, so a failed
+        # Flags are set only after the Feishu post succeeds, so a failed
         # post leaves the alert eligible for retry on the next tick.
-        key = f"noreview:{pid}:{iid}:{sha}"
-        if not state.flagged(key) and key not in fresh_keys:
-            reason = _skip_reason(state, cfg, mr)
-            fresh.append({**mr, "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0"),
-                          "_reason": f"the diff is {reason}" if reason else ""})
-            fresh_keys.append(key)
+        if skipped := _skip_reason(state, cfg, mr):
+            reason = f"the diff is {skipped}"
+        fresh.append({**mr, "_reason": reason,
+                      "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0")})
+        fresh_keys.append(key)
     if len(fresh) > 3:
         rows = []
         for mr in fresh[:15]:
@@ -634,4 +679,5 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
                    + (f": {mr['_reason']}." if mr["_reason"] else ".")}]],
                 at_gitlab_user=mr["author"]["username"])
             state.flag_once(key)
-    state.set_cursor(merged_key, max_updated)
+    if not held:
+        state.set_cursor(merged_key, max_updated)

@@ -663,6 +663,7 @@ def _merged_mr_fixture(sha="m1", merged_at="2026-08-07T12:00:00Z",
     responses.get(f"{API}/projects/7", json={
         "path_with_namespace": "g/app",
         "web_url": "https://gitlab.internal.example/g/app"})
+    responses.get(f"{API}/projects/7/merge_requests/30/changes", status=404)
 
 @responses.activate
 def test_merged_without_review_alerts_once(tmp_path):
@@ -779,6 +780,8 @@ def _merged_mrs_fixture(n):
     responses.get(f"{API}/projects/7", json={
         "path_with_namespace": "g/app",
         "web_url": "https://gitlab.internal.example/g/app"})
+    for i in range(n):
+        responses.get(f"{API}/projects/7/merge_requests/{30 + i}/changes", status=404)
 
 @responses.activate
 def test_merged_without_review_batches_over_three(tmp_path):
@@ -1343,3 +1346,174 @@ def test_waiting_reviews_are_delivered_once_before_the_runs(tmp_path, monkeypatc
     assert main(["review"]) == 0
     assert order == ["deliver with 2 accounts", "run", "run"]
     assert "'failed': 4" in capsys.readouterr().out
+
+BASELINE, MERGE = "2026-08-07T00:00:00Z", "2026-08-07T12:00:00Z"
+
+def _scan(tmp_path):
+    # As after an earlier run: merges since BASELINE have not been looked at yet.
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st = State.load(cfg.state_path)
+    st.set_cursor("mr_updated_after", BASELINE)
+    return cfg, st, FakeFeishu()
+
+def _titles(fk):
+    return [title for title, _, _ in fk.posts]
+
+@pytest.mark.parametrize("answer, held", [
+    ({"status": 503}, True), ({"status": 429}, True), ({"body": requests.ConnectionError("down")}, True),
+    ({"status": 403}, False), ({"status": 404}, False)])
+@responses.activate
+def test_temporary_project_failure_keeps_the_merged_scan_in_place(tmp_path, answer, held):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged()]); _serve(5)
+    responses.replace("GET", f"{API}/projects/7", **answer)
+    out = run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert (out["reviewed"], out["merged_unreviewed"], fk.posts) == (0, 0, [])
+    assert st.get_cursor("mr_updated_after:merged") == (BASELINE if held else MERGE)
+    responses.reset(); _listed(merged=[_merged()]); _serve(5)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == held
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@pytest.mark.parametrize("verdict, title", [
+    (CLEAN_VERDICT, "🔎 Reviewed after merge: mr 5, no issues"),
+    (ISSUES, "🔎 Reviewed after merge: mr 5, 1 issue(s)")])
+@responses.activate
+def test_merged_without_review_is_reviewed_afterwards(tmp_path, verdict, title):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged()]); _serve(5)
+    with patch("forgeguard.review.run_claude", return_value=verdict):
+        out = run_review_tick(GitLab(cfg), st, fk, cfg)
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert out == {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+    assert _titles(fk) == [title] and fk.posts[0][2] == "alice"
+    assert len(_calls("POST", "/notes")) == 1 and _calls("POST", "/approve") == []
+    assert st.get_cursor("reviewed:7:5") == "head1"
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@responses.activate
+def test_unreadable_merged_change_keeps_todays_alert(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(5), _merged(6)]); _serve(6)
+    responses.get(CHANGES, status=404)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        out = run_review_tick(GitLab(cfg), st, fk, cfg)
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert (out["merged_unreviewed"], out["reviewed"], out["failed"]) == (1, 1, 0)
+    assert _titles(fk) == ["🔎 Reviewed after merge: mr 6, no issues", "⚠️ Merged without review: mr 5"]
+    assert "No recorded ForgeGuard review for head head1: GitLabError: GitLab 404" in str(fk.posts[1])
+
+@responses.activate
+def test_merged_reviews_are_limited_per_run(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(i) for i in range(1, 8)])
+    for i in range(1, 8):
+        _serve(i)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        first = run_review_tick(GitLab(cfg), st, fk, cfg)
+        assert st.get_cursor("mr_updated_after:merged") == BASELINE
+        second = run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert [(o["reviewed"], o["merged_unreviewed"]) for o in (first, second)] == [(5, 0), (2, 0)]
+    assert model.call_count == 7 and all("Reviewed after merge" in t for t in _titles(fk))
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@responses.activate
+def test_limit_during_merged_reviews_retries_next_run(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(5), _merged(6)]); _serve(5); _serve(6)
+    with patch("forgeguard.review.run_claude",
+               side_effect=[ClaudeLimit(None), CLEAN_VERDICT, CLEAN_VERDICT]) as model:
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+        assert model.call_count == 1                 # the second MR would fail the same way
+        assert st.get_cursor("mr_updated_after:merged") == BASELINE
+        assert fk.posts == [] and fk.sent == []
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 2
+
+@responses.activate
+def test_limit_during_open_reviews_leaves_merged_ones_for_later(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(opened=[_mr(5)], merged=[_merged(6)]); _serve(5); _serve(6)
+    with patch("forgeguard.review.run_claude", side_effect=ClaudeLimit(None)) as model:
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert model.call_count == 1 and fk.posts == []
+    assert st.get_cursor("mr_updated_after:merged") == BASELINE
+
+@responses.activate
+def test_oversized_merged_change_gets_one_message_and_no_note(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged()]); _serve(5, diff="x" * 400_000)
+    outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(2)]
+    assert [(o["merged_unreviewed"], o["skipped_large"]) for o in outs] == [(1, 0), (0, 0)]
+    assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "too large" in str(fk.posts)
+    assert _calls("POST", "/notes") == []
+
+@responses.activate
+def test_finished_review_of_a_merged_change_is_never_reported_as_missing(tmp_path):
+    # The first account may not comment; the next run lets every account try.
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged()]); responses.get(MR, json=_merged())
+    responses.post(NOTES, status=403, match=[matchers.header_matcher({"PRIVATE-TOKEN": "tok"})])
+    _serve(5)
+    first, second = GitLab(cfg), GitLab(cfg, token="tok2")
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        out = run_review_tick(first, st, fk, cfg, bots=[first, second])
+        assert (out["failed"], out["merged_unreviewed"], fk.posts) == (1, 0, [])
+        assert deliver_waiting(st, fk, cfg, [first, second]) == 0
+        run_review_tick(first, st, fk, cfg, bots=[first, second])
+    assert model.call_count == 1 and _calls("POST", "/approve") == []
+    assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@responses.activate
+def test_merged_review_that_nobody_may_post_ends_with_one_message(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged()]); responses.get(MR, json=_merged()); _serve(5)
+    responses.replace("POST", NOTES, status=403)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        waiting = []
+        for _ in range(3):
+            waiting.append(deliver_waiting(st, fk, cfg, [GitLab(cfg)]))
+            run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert waiting == [0, 1, 0] and model.call_count == 1
+    assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "GitLab 403" in str(fk.posts)
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@responses.activate
+def test_reported_merge_is_not_paid_for_again_while_the_scan_is_held(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(5), _merged(6)]); _serve(5)
+    responses.get(f"{API}/projects/7/merge_requests/6/changes", status=500)
+    with patch("forgeguard.review.run_claude", side_effect=RuntimeError("timed out")) as model:
+        outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(3)]
+    assert model.call_count == 1 and st.get_cursor("mr_updated_after:merged") == BASELINE
+    assert [o["merged_unreviewed"] for o in outs] == [1, 0, 0]
+    assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "timed out" in str(fk.posts)
+
+@responses.activate
+def test_change_that_always_fails_does_not_hold_the_scan_for_ever(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    def listed(newest):
+        responses.reset(); _listed(merged=[_merged(6, at=newest), _merged(5)]); _serve(6)
+        responses.get(CHANGES, status=500)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        listed("2026-08-08T11:00:00Z")
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+        assert st.get_cursor("mr_updated_after:merged") == BASELINE and len(fk.posts) == 1
+        listed("2026-08-08T13:00:00Z")               # a day behind the newest merge
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert _titles(fk)[1:] == ["⚠️ Merged without review: mr 5"] and "GitLab 500" in str(fk.posts)
+    assert st.get_cursor("mr_updated_after:merged") == "2026-08-08T13:00:00Z"
+
+@pytest.mark.parametrize("usermap, rate", [
+    ({}, {}),                                        # "no Feishu mapping" hint
+    ({"alice": "ou_1"}, RATE)])                      # "close to the usage limit" warning
+@responses.activate
+def test_failing_side_message_neither_repeats_nor_replaces_the_review_message(tmp_path, usermap, rate):
+    cfg, st, fk = _scan(tmp_path)
+    fk.usermap, fk.notify = usermap, Mock(side_effect=[RuntimeError("feishu is down"), None])
+    _listed(merged=[_merged()]); _serve(5)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model, \
+         patch.dict(review.RATE_LIMIT, rate, clear=True):
+        for _ in range(3):
+            run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert model.call_count == 1 and _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
