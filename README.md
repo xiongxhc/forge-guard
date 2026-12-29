@@ -51,7 +51,9 @@ template.
   "N+") no review is run at all — a review of a fragment reads like a
   verdict on the MR — only an alert and, if one exists, the stale review
   note rewritten to "not reviewed" — so a missing review is never
-  mistaken for a clean one. MRs merged before the tick could review
+  mistaken for a clean one. An MR whose diff GitLab is still preparing is left
+  for the next tick, and one without changed files is passed over in silence.
+  MRs merged before the tick could review
   their final head are reviewed after the merge, up to five per run
   (CE cannot require approvals, so fast merges skip the advisory
   review): same note, no approval, and a Feishu message titled "Reviewed

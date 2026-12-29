@@ -314,6 +314,10 @@ def _render_note(v: dict, sha: str) -> str:
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
+def _preparing(mr: dict) -> bool:
+    # GitLab lists a new MR before its diff exists, and updates it once the diff is there.
+    return mr.get("prepared_at", "") is None
+
 def _skip_reason(state: State, cfg: Config, mr: dict) -> str | None:
     # Why this version was not reviewed on purpose. Adding the full-review label reopens
     # the question, unless the label cannot change the answer ("final").
@@ -383,9 +387,11 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     full = cfg.full_review_label in (mr.get("labels") or [])
     cap = cfg.diff_cap_full if full else cfg.diff_cap_bytes
     size = len(diff.encode())
-    if partial or size > cap:
-        if mr.get("state") == "merged":
-            pass  # too late for a label or a split; the merged scan tells the author
+    reason = ("truncated" if partial else "no changes" if not files
+              else "too large" if size > cap else None)
+    if reason:
+        if reason == "no changes" or mr.get("state") == "merged":
+            pass  # nothing to say, or too late for a label or a split: the merged scan tells the author
         elif partial:
             # A review of a truncated payload reads like a verdict on the
             # MR; don't produce one. Only an already-posted review note
@@ -433,8 +439,7 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
                        f"split the MR."}]],
                     at_gitlab_user=mr["author"]["username"])
         state.set_cursor(f"skipped:{pid}:{iid}", json.dumps({
-            "sha": sha, "reason": "truncated" if partial else "too large",
-            "final": partial or full}))
+            "sha": sha, "reason": reason, "final": full or reason != "too large"}))
         return "skipped_large"
     # A finished review is kept until its note and chat message are out, so a
     # failed post is retried without paying for the same review again.
@@ -508,7 +513,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
     if cursor:
         params["updated_after"] = cursor
     mrs = [m for m in gl.get_all("/merge_requests", **params)
-           if cfg.review_match(m["target_branch"])]
+           if cfg.review_match(m["target_branch"]) and not _preparing(m)]
     if cursor and not state.get_cursor(f"{cursor_key}:merged"):
         # Keep the previous scan boundary before opened-MR processing advances it.
         state.set_cursor(f"{cursor_key}:merged", cursor)
@@ -607,6 +612,12 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if (state.get_cursor(f"reviewed:{pid}:{iid}") == sha
                 or state.flagged(key) or key in fresh_keys):
             continue
+        # A failure that lasts must not hold the scan for ever: a day behind the newest
+        # merge it is reported instead.
+        recent = max_updated_at - merged_at < timedelta(days=1)
+        if _preparing(mr) and recent:
+            held = True  # the cursor would pass its merge date before it is ready
+            continue
         verdict_key, reason = f"verdict:{pid}:{iid}", ""
         waiting = state.get_cursor(verdict_key)
         try:
@@ -630,20 +641,20 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             finished = state.get_cursor(verdict_key) != waiting
             if finished or not isinstance(e, (GitLabError, requests.RequestException)):
                 budget -= 1
-            # A failure that lasts must not hold the scan for ever: a day behind the newest
-            # merge it is reported instead.
-            if finished or (_temporary(e) and max_updated_at - merged_at < timedelta(days=1)):
+            if finished or (_temporary(e) and recent):
                 out["failed"] += 1
                 held = True
                 continue
             if pid not in projects and not _temporary(e):
                 continue  # the project is gone for this account
             reason = rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)
+        if skipped := _skip_reason(state, cfg, mr):
+            if skipped == "no changes":
+                continue
+            reason = f"the diff is {skipped}"
         out["merged_unreviewed"] += 1
         # Flags are set only after the Feishu post succeeds, so a failed
         # post leaves the alert eligible for retry on the next tick.
-        if skipped := _skip_reason(state, cfg, mr):
-            reason = f"the diff is {skipped}"
         fresh.append({**mr, "_reason": reason,
                       "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0")})
         fresh_keys.append(key)

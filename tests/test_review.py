@@ -1559,3 +1559,59 @@ def test_limit_between_the_two_checks_posts_nothing(tmp_path):
         assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
     assert _calls("POST", "/notes") == [] and fk.posts == [] and "paused" in fk.sent[0][0]
     assert not [k for k in st.d["cursors"] if k.startswith(("verdict:", "reviewed:"))]
+
+LATER = "2026-08-07T13:00:00Z"
+
+@responses.activate
+def test_open_change_is_left_alone_until_its_diff_exists(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(opened=[_mr(5, prepared_at=None, updated_at=LATER), _mr(6, prepared_at=MERGE)]); _serve(6)
+    responses.get(CHANGES, json={"sha": "head1", "changes": []})
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        out = run_review_tick(GitLab(cfg), st, fk, cfg)
+        assert out == {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+        assert not [k for k in st.d["cursors"] if k.endswith(":7:5")] and "mr 5" not in str(fk.posts)
+        assert st.get_cursor("mr_updated_after") == "2026-08-07T10:00:00Z"        # not moved to LATER
+        responses.reset(); _listed(opened=[_mr(5, prepared_at=LATER, updated_at=LATER)]); _serve(5)
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    assert model.call_count == 2 and st.get_cursor("reviewed:7:5") == "head1"
+
+@responses.activate
+def test_merged_change_without_a_diff_yet_holds_the_scan(tmp_path):
+    # A later merge must not move the scan past it: the window goes by the merge date.
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(5, prepared_at=None), _merged(6, at=LATER, prepared_at=LATER)]); _serve(6)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        out = run_review_tick(GitLab(cfg), st, fk, cfg)
+        assert out == {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+        assert st.get_cursor("mr_updated_after:merged") == BASELINE and len(fk.posts) == 1
+        responses.reset(); _listed(merged=[_merged(5, prepared_at=MERGE)]); _serve(5)
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    assert st.get_cursor("reviewed:7:5") == "head1"
+
+@responses.activate
+def test_merged_change_that_never_gets_a_diff_does_not_hold_the_scan_for_ever(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    newest = "2026-08-08T13:00:00Z"
+    _listed(merged=[_merged(5, prepared_at=None), _merged(6, at=newest)]); _serve(6)
+    responses.get(CHANGES, json={"sha": "head1", "changes": []})
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert st.get_cursor("mr_updated_after:merged") == newest
+
+@responses.activate
+def test_change_without_files_is_skipped_in_silence(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    responses.get(CHANGES, json={"sha": "head1", "changes": []}); _serve(5)
+    _listed(opened=[_mr(prepared_at=MERGE)])
+    with patch("forgeguard.review.run_reviewer") as model:
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 0
+        responses.remove("GET", f"{API}/merge_requests")
+        _listed(opened=[_mr(prepared_at=MERGE, labels=["forge-guard:full-review"])])
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+        assert _on_record(st, 5) == ("head1", "no changes") and len(_calls("GET", "/changes")) == 1
+        responses.remove("GET", f"{API}/merge_requests"); _listed(merged=[_merged()])
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["merged_unreviewed"] == 0
+    model.assert_not_called()
+    assert _calls("POST", "/") == [] and fk.posts == [] and fk.sent == []
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
