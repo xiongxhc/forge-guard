@@ -313,6 +313,19 @@ def _render_note(v: dict, sha: str) -> str:
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
+def _skip_reason(state: State, cfg: Config, mr: dict) -> str | None:
+    # Why this version was not reviewed on purpose. Adding the full-review label reopens
+    # the question, unless the label cannot change the answer ("final").
+    s = json.loads(state.get_cursor(f"skipped:{mr['project_id']}:{mr['iid']}") or "{}")
+    if s.get("sha") == mr["sha"] and (
+            s["final"] or cfg.full_review_label not in (mr.get("labels") or [])):
+        return s["reason"]
+    return None
+
+def _done(state: State, cfg: Config, mr: dict) -> bool:
+    return (state.get_cursor(f"reviewed:{mr['project_id']}:{mr['iid']}") == mr["sha"]
+            or _skip_reason(state, cfg, mr) is not None)
+
 def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
              sha: str, verdict: dict, bots: list[GitLab]) -> None:
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
@@ -340,6 +353,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
         at_gitlab_user=author)
     state.set_cursor(f"reviewed:{pid}:{iid}", sha)
     state.drop_cursor(f"verdict:{pid}:{iid}")
+    state.drop_cursor(f"skipped:{pid}:{iid}")
     if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
         feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
                       f"add to forge-guard-usermap.json to enable @mentions")
@@ -409,7 +423,9 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
                        f"push, up to {cfg.diff_cap_full // 1000} KB. Above that, "
                        f"split the MR."}]],
                     at_gitlab_user=mr["author"]["username"])
-        state.set_cursor(f"reviewed:{pid}:{iid}", sha)
+        state.set_cursor(f"skipped:{pid}:{iid}", json.dumps({
+            "sha": sha, "reason": "truncated" if partial else "too large",
+            "final": partial or full}))
         return "skipped_large"
     # A finished review is kept until its note and chat message are out, so a
     # failed post is retried without paying for the same review again.
@@ -464,7 +480,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                 project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
                 if project["path_with_namespace"] in cfg.exclude:
                     continue
-                if state.get_cursor(f"reviewed:{pid}:{iid}") != sha:
+                if not _done(state, cfg, mr):
                     out[_review_mr(gl, state, feishu, cfg, project, mr, bots)] += 1
                 max_updated = max(max_updated, mr["updated_at"])
             except ReviewLimit as e:
@@ -474,8 +490,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                 out["failed"] += 1
                 reset_key = e.resets_at if e.resets_at is not None else "unknown"
                 if state.flag_once(f"limit:{e.provider}:{e.window}:{reset_key}"):
-                    waiting = sum(1 for m in mrs[i:] if state.get_cursor(
-                        f"reviewed:{m['project_id']}:{m['iid']}") != m["sha"])
+                    waiting = sum(1 for m in mrs[i:] if not _done(state, cfg, m))
                     when = (fmt_reset(e.resets_at) if e.resets_at
                             else f"an unknown time ({e.provider} said: {e.detail})")
                     feishu.notify(rewrite_gitlab_links(f"⏸️ forge-guard paused: {e.provider} "
@@ -550,7 +565,9 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         # post leaves the alert eligible for retry on the next tick.
         key = f"noreview:{pid}:{iid}:{sha}"
         if not state.flagged(key) and key not in fresh_keys:
-            fresh.append({**mr, "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0")})
+            reason = _skip_reason(state, cfg, mr)
+            fresh.append({**mr, "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0"),
+                          "_reason": f"the diff is {reason}" if reason else ""})
             fresh_keys.append(key)
     if len(fresh) > 3:
         rows = []
@@ -564,7 +581,8 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
                 {"tag": "text", "text": " "},
                 {"tag": "a", "text": f"{path}!{mr['iid']}",
                  "href": rebase_url(mr["web_url"], cfg.gitlab_url)},
-                {"tag": "text", "text": f" · merged {mr['_merge_time']} · {mr['title']}"}])
+                {"tag": "text", "text": f" · merged {mr['_merge_time']} · {mr['title']}"}]
+                + ([{"tag": "text", "text": f" · {mr['_reason']}"}] if mr["_reason"] else []))
         if len(fresh) > 15:
             rows.append([{"tag": "text",
                           "text": f"…and {len(fresh) - 15} more"}])
@@ -581,7 +599,8 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
                    "href": rebase_url(mr["web_url"], cfg.gitlab_url)}],
                  [{"tag": "text", "text":
                    f"Merged {mr['_merge_time']} into {mr['target_branch']}. "
-                   f"No recorded ForgeGuard review for head {mr['sha'][:8]}."}]],
+                   f"No recorded ForgeGuard review for head {mr['sha'][:8]}"
+                   + (f": {mr['_reason']}." if mr["_reason"] else ".")}]],
                 at_gitlab_user=mr["author"]["username"])
             state.flag_once(key)
     state.set_cursor(merged_key, max_updated)

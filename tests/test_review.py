@@ -490,7 +490,7 @@ def test_oversized_diff_alerts_once_per_mr_with_label_hint(tmp_path):
     out = run_review_tick(GitLab(cfg), st, fk, cfg)
     assert out == {"reviewed": 0, "skipped_large": 1, "failed": 0, "merged_unreviewed": 0}
     assert len(fk.posts) == 1
-    assert st.get_cursor("reviewed:7:6") == "h3"
+    assert st.get_cursor("reviewed:7:6") is None and _on_record(st, 6) == ("h3", "too large")
 
 @responses.activate
 def test_full_review_label_raises_cap(tmp_path):
@@ -551,7 +551,7 @@ def test_truncated_diff_not_reviewed_and_alerted_once(tmp_path):
     flat = [s for line in lines for s in line]
     assert any("1 of 3" in s.get("text", "") for s in flat)
     assert any("How to get it reviewed" in s.get("text", "") and "split the MR" in s.get("text", "") for s in flat)
-    assert st.get_cursor("reviewed:7:8") == "h8"
+    assert st.get_cursor("reviewed:7:8") is None and _on_record(st, 8) == ("h8", "truncated")
     responses.reset(); _truncated_mr()
     with patch("forgeguard.review.run_claude"):
         run_review_tick(GitLab(cfg), st, fk, cfg)
@@ -1117,3 +1117,99 @@ def test_approval_refused_for_a_newer_version_is_not_an_error(tmp_path):
         out = run_review_tick(GitLab(cfg), st, FakeFeishu(), cfg)
     assert (out["reviewed"], out["failed"]) == (1, 0)
     assert st.get_cursor("reviewed:7:5") == "head1"
+
+def _mr(iid=5, sha="head1", **more):
+    return {"iid": iid, "project_id": 7, "sha": sha, "title": f"mr {iid}", "description": "",
+            "target_branch": "main", "author": {"username": "alice"}, "labels": [],
+            "state": "opened", "merged_at": None, "updated_at": "2026-08-07T10:00:00Z",
+            "web_url": f"https://gitlab.internal.example/g/app/-/merge_requests/{iid}", **more}
+
+def _merged(iid=5, sha="head1", at="2026-08-07T12:00:00Z", **more):
+    return _mr(iid, sha, state="merged", merged_at=at, updated_at=at, **more)
+
+def _listed(opened=(), merged=()):
+    for name, mrs in (("opened", opened), ("merged", merged)):
+        responses.get(f"{API}/merge_requests", json=list(mrs), headers={"X-Next-Page": ""},
+                      match=[matchers.query_param_matcher({"state": name}, strict_match=False)])
+    responses.get(f"{API}/projects/7", json={
+        "path_with_namespace": "g/app", "web_url": "https://gitlab.internal.example/g/app"})
+
+def _serve(iid, diff="+ hello"):
+    url = f"{API}/projects/7/merge_requests/{iid}"
+    responses.get(f"{url}/changes", json={"changes": [{"diff": diff}]})
+    responses.get(f"{url}/notes", json=[], headers={"X-Next-Page": ""})
+    responses.post(f"{url}/notes", json={"id": iid})
+    responses.post(f"{url}/approve", json={})
+
+def _on_record(st, iid):
+    skipped = json.loads(st.get_cursor(f"skipped:7:{iid}"))
+    return skipped["sha"], skipped["reason"]
+
+@responses.activate
+def test_label_added_later_gets_the_review(tmp_path):
+    _big_mr()
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as rc:
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["skipped_large"] == 1
+        rc.assert_not_called()
+        responses.reset(); _big_mr(labels=["forge-guard:full-review"])   # same version
+        responses.post(f"{API}/projects/7/merge_requests/6/approve", json={})
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    assert st.get_cursor("reviewed:7:6") == "h2" and st.get_cursor("skipped:7:6") is None
+
+@pytest.mark.parametrize("listed, env", [
+    (_truncated_mr, {}),
+    (_big_mr, {}),
+    (lambda: _big_mr(labels=["forge-guard:full-review"]), {"FORGEGUARD_DIFF_CAP_FULL": "350000"}),
+])
+@responses.activate
+def test_skipped_version_is_not_looked_at_again(tmp_path, listed, env):
+    listed()
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), **env))
+    fk = FakeFeishu()
+    first = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+    posts = len(fk.posts)
+    second = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+    assert (first["skipped_large"], second["skipped_large"], second["failed"]) == (1, 0, 0)
+    assert len(_calls("GET", "/changes")) == 1 and len(fk.posts) == posts
+
+@responses.activate
+def test_pause_message_does_not_count_skipped_merge_requests(tmp_path):
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    _listed(opened=[_mr(6, "h2")]); _serve(6, diff="x" * 400_000)
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    responses.reset(); _listed(opened=[_mr(5, "h1"), _mr(6, "h2")]); _serve(5)
+    with patch("forgeguard.review.run_claude", side_effect=ClaudeLimit(1788348600, "five_hour")):
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert "1 MR(s) waiting" in fk.sent[-1][0]
+
+@responses.activate
+def test_skipped_and_merged_is_reported_with_the_reason(tmp_path):
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    _listed(opened=[_mr(6, "h2")]); _serve(6, diff="x" * 400_000)
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    fk.posts.clear()
+    responses.reset(); _listed(merged=[_merged(6, "h2")])       # its changes are not read again
+    outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(2)]
+    assert [o["merged_unreviewed"] for o in outs] == [1, 0]
+    assert len(fk.posts) == 1
+    title, lines, at_user = fk.posts[0]
+    assert (title, at_user) == ("⚠️ Merged without review: mr 6", "alice")
+    assert "too large" in str(lines)
+
+@responses.activate
+def test_batched_merge_alert_names_the_reason(tmp_path):
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    _listed(opened=[_mr(i, "h") for i in range(1, 5)])
+    for i in range(1, 5):
+        _serve(i, diff="x" * 400_000)
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    fk.posts.clear()
+    responses.reset(); _listed(merged=[_merged(i, "h") for i in range(1, 5)])
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert [t for t, _, _ in fk.posts] == ["⚠️ Merged without review: 4 MRs"]
+    assert all("too large" in str(row) for row in fk.posts[0][1])
