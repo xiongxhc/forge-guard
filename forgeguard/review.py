@@ -663,8 +663,9 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         # A failure may keep the scan in place for a day, counted from its first time: one
         # that lasts is reported in the end, a hiccup costs nothing however old the merge is.
         nonlocal held
-        since = state.get_cursor(f"failing:{key}") or max_updated
-        if max_updated_at - _event_time(since) >= timedelta(days=1):
+        now = datetime.now(timezone.utc)
+        since = state.get_cursor(f"failing:{key}") or now.isoformat()
+        if now - _event_time(since) >= timedelta(days=1):
             return False
         state.set_cursor(f"failing:{key}", since)
         held = True

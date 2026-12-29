@@ -1,4 +1,5 @@
 import json, re, time, pytest, requests, responses
+from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 from unittest.mock import Mock, patch
@@ -1345,6 +1346,14 @@ def _scan(tmp_path):
 def _titles(fk):
     return [title for title, _, _ in fk.posts]
 
+def _at(now):
+    # The time it is during a run.
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(now).astimezone(tz)
+    return patch("forgeguard.review.datetime", Clock)
+
 @pytest.mark.parametrize("answer, held", [
     ({"status": 503}, True), ({"status": 429}, True), ({"body": requests.ConnectionError("down")}, True),
     ({"status": 403}, False), ({"status": 404}, False)])
@@ -1515,10 +1524,12 @@ def test_lasting_failure_does_not_hold_the_scan_for_ever(tmp_path, failing, coun
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
         for newest in ("2026-08-08T13:00:00Z", "2026-08-09T12:00:00Z"):
             listed(newest)                            # less than a day after the first failure
-            run_review_tick(GitLab(cfg), st, fk, cfg)
+            with _at(newest):
+                run_review_tick(GitLab(cfg), st, fk, cfg)
             assert st.get_cursor("mr_updated_after:merged") == BASELINE and len(fk.posts) == 1
         listed("2026-08-09T13:00:00Z")
-        run_review_tick(GitLab(cfg), st, fk, cfg)
+        with _at("2026-08-09T13:00:00Z"):
+            run_review_tick(GitLab(cfg), st, fk, cfg)
     assert _titles(fk)[1:] == [title] and str(fk.posts[1]).count("GitLab 500") == count
     assert st.get_cursor("mr_updated_after:merged") == "2026-08-09T13:00:00Z"
 
@@ -1618,7 +1629,8 @@ def test_merged_change_that_never_gets_a_diff_does_not_hold_the_scan_for_ever(tm
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
         for newest, scanned in (("2026-08-08T13:00:00Z", BASELINE), ("2026-08-09T13:00:00Z",) * 2):
             _listed(merged=[_merged(5), _merged(6, at=newest)])
-            assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 0
+            with _at(newest):
+                assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 0
             assert st.get_cursor("mr_updated_after:merged") == scanned
             responses.remove("GET", f"{API}/merge_requests")
     assert _titles(fk)[1:] == ["⚠️ Merged without review: mr 5"] and "not prepared the diff" in str(fk.posts)
@@ -1876,7 +1888,8 @@ def test_alert_is_given_up_after_a_day_of_refusals_but_not_of_silence(tmp_path, 
     works, fk.notify_post = fk.notify_post, Mock(side_effect=error)
     def run(newest):
         _listed(merged=[_merged(6, at=newest), _merged(5)])
-        failed = run_review_tick(GitLab(cfg), st, fk, cfg)["failed"]
+        with _at(newest):
+            failed = run_review_tick(GitLab(cfg), st, fk, cfg)["failed"]
         responses.remove("GET", f"{API}/merge_requests")
         return failed, st.get_cursor("mr_updated_after:merged") == newest
     assert [run(t) for t in ("2026-08-09T12:00:00Z", "2026-08-10T11:00:00Z")] == [(1, False)] * 2
@@ -1936,9 +1949,10 @@ def test_changes_that_are_not_ready_use_up_no_review(tmp_path):
         assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
     assert st.get_cursor("reviewed:7:7") == "head1"
 
-def _run_with(cfg, st, fk, *merged):
+def _run_with(cfg, st, fk, *merged, now=MERGE):
     _listed(merged=merged)
-    run_review_tick(GitLab(cfg), st, fk, cfg)
+    with _at(now):
+        run_review_tick(GitLab(cfg), st, fk, cfg)
     responses.remove("GET", f"{API}/merge_requests")
     return st.get_cursor("mr_updated_after:merged")
 
@@ -1951,9 +1965,9 @@ def test_alert_after_a_lasting_failure_gets_a_day_of_its_own(tmp_path):
     responses.get(CHANGES, status=500)
     works, fk.notify_post = fk.notify_post, Mock(side_effect=RuntimeError("feishu is down"))
     assert _run_with(cfg, st, fk, _merged(5)) == BASELINE
-    assert _run_with(cfg, st, fk, _merged(6, at=NEXT_DAY), _merged(5)) == BASELINE    # reported now
+    assert _run_with(cfg, st, fk, _merged(6, at=NEXT_DAY), _merged(5), now=NEXT_DAY) == BASELINE    # reported now
     fk.notify_post = works
-    assert _run_with(cfg, st, fk, _merged(6, at=NEXT_DAY), _merged(5)) == NEXT_DAY
+    assert _run_with(cfg, st, fk, _merged(6, at=NEXT_DAY), _merged(5), now=NEXT_DAY) == NEXT_DAY
     assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "GitLab 500" in str(fk.posts)
 
 @responses.activate
@@ -1965,7 +1979,7 @@ def test_alert_that_was_given_up_is_not_tried_again(tmp_path):
     _run_with(cfg, st, fk, _merged(5))
     tries = []
     for _ in range(2):
-        assert _run_with(cfg, st, fk, _merged(7, at=NEXT_DAY), _merged(5)) == BASELINE
+        assert _run_with(cfg, st, fk, _merged(7, at=NEXT_DAY), _merged(5), now=NEXT_DAY) == BASELINE
         tries.append(fk.notify_post.call_count)
     assert tries == [4, 4]
 
@@ -2008,3 +2022,17 @@ def test_slash_inside_a_line_stays_as_it_is(tmp_path):
         run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
     body = _bodies("POST", "/notes")[0]["body"]
     assert text in body and "\\" not in body
+
+@pytest.mark.parametrize("later, newer, told", [
+    ("2026-08-10T09:10:00Z", ["2026-08-10T09:05:00Z"], []),
+    ("2026-08-11T08:59:00Z", [], []),
+    ("2026-08-11T09:00:00Z", [], ["⚠️ Merged without review: mr 5"])])
+@responses.activate
+def test_day_of_patience_goes_by_the_clock_and_not_by_merge_dates(tmp_path, later, newer, told):
+    # Merged on Friday, failing since Monday: a newer merge does not end the day, no newer one does not extend it.
+    cfg, st, fk = _scan(tmp_path)
+    st.set_cursor("reviewed:7:6", "head1")
+    responses.get(CHANGES, status=500)
+    _run_with(cfg, st, fk, _merged(5), now="2026-08-10T09:00:00Z")
+    _run_with(cfg, st, fk, _merged(5), *[_merged(6, at=t) for t in newer], now=later)
+    assert _titles(fk) == told
