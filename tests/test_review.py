@@ -837,15 +837,13 @@ def test_merged_without_review_three_or_fewer_stays_individual(tmp_path):
 
 @responses.activate
 def test_failed_alert_post_leaves_batch_unflagged_for_retry(tmp_path):
-    import pytest
     class FailingFeishu(FakeFeishu):
         def notify_post(self, *a, **k): raise RuntimeError("feishu down")
     _merged_mrs_fixture(4)
     cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
     st = State.load(cfg.state_path)
     st.set_cursor("mr_updated_after", "2026-08-07T00:00:00Z")
-    with pytest.raises(RuntimeError):
-        run_review_tick(GitLab(cfg), st, FailingFeishu(), cfg)
+    run_review_tick(GitLab(cfg), st, FailingFeishu(), cfg)
     st2 = State.load(cfg.state_path)              # finally-saved state from failed tick
     responses.reset(); _merged_mrs_fixture(4)
     fk = FakeFeishu()
@@ -1536,11 +1534,13 @@ def test_failing_side_message_neither_repeats_nor_replaces_the_review_message(tm
             run_review_tick(GitLab(cfg), st, fk, cfg)
     assert model.call_count == 1 and _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
 
+@pytest.mark.parametrize("error", [
+    requests.ReadTimeout, requests.ConnectionError, requests.exceptions.ChunkedEncodingError])
 @responses.activate
-def test_change_that_never_answers_does_not_stop_the_run(tmp_path):
+def test_change_that_never_answers_does_not_stop_the_run(tmp_path, error):
     cfg, st, fk = _scan(tmp_path)
     _listed(opened=[_mr(5), _mr(6)], merged=[_merged(8)]); _serve(6); _serve(8)
-    responses.get(CHANGES, body=requests.ReadTimeout("read timed out"))
+    responses.get(CHANGES, body=error("no answer"))
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
         outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(2)]
     assert [(o["reviewed"], o["failed"]) for o in outs] == [(2, 1), (0, 1)]
@@ -1656,3 +1656,55 @@ def test_version_with_issues_takes_back_an_earlier_approval(tmp_path):
         out = run_review_tick(bots[0], State.load(cfg.state_path), FakeFeishu(), cfg, bots=bots)
     assert (out["reviewed"], out["failed"]) == (1, 0)
     assert [r.headers["PRIVATE-TOKEN"] for r in _calls("POST", "/unapprove")] == ["tok", "tok2"]
+
+@responses.activate
+def test_outage_during_a_run_is_not_reported_for_finished_reviews(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    st.set_cursor("reviewed:7:6", "head1")
+    _listed(opened=[_mr(6), _mr(5)])
+    responses.replace("GET", f"{API}/projects/7", body=requests.ConnectionError("down"))
+    assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+    assert len(fk.sent) == 1 and "/merge_requests/5" in fk.sent[0][0]
+
+class PickyFeishu(FakeFeishu):
+    # Feishu refuses some texts for good, for example a title with an e-mail address.
+    def notify_post(self, title, lines, *args, **kwargs):
+        if "mr 5" in title + str(lines):
+            raise RuntimeError("feishu send error: 230028")
+        super().notify_post(title, lines, *args, **kwargs)
+
+@pytest.mark.parametrize("others", [[6], [6, 7, 8]])          # told one by one, or in one list
+@responses.activate
+def test_refused_alert_neither_ends_the_run_nor_hides_the_others(tmp_path, others):
+    cfg, st, _ = _scan(tmp_path)
+    fk, merged = PickyFeishu(), [_merged(i) for i in [5] + others]
+    _listed(merged=merged); _serve(5); _serve(9)
+    for i in others:
+        responses.get(f"{API}/projects/7/merge_requests/{i}/changes", status=404)
+    with patch("forgeguard.review.run_claude", side_effect=RuntimeError("timed out")) as model:
+        outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(3)]
+    assert _titles(fk) == [f"⚠️ Merged without review: mr {i}" for i in others]
+    assert model.call_count == 1 and [o["failed"] for o in outs] == [1, 1, 1]
+    assert st.get_cursor("mr_updated_after:merged") == BASELINE
+    newest = "2026-08-08T13:00:00Z"                            # but not for ever
+    responses.remove("GET", f"{API}/merge_requests"); _listed(merged=[_merged(9, at=newest)] + merged)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert st.get_cursor("mr_updated_after:merged") == newest
+
+@pytest.mark.parametrize("author, reviewed, writes", [
+    (2, 1, [("PUT", "tok2")]),
+    (1, 0, [])])            # its own note: wait for a new token, never a second note
+@responses.activate
+def test_expired_token_does_not_keep_the_others_from_their_notes(tmp_path, author, reviewed, writes):
+    responses.get(NOTES, json=[{"id": 42, "body": f"{review.MARKER}\nold", "author": {"id": author}}],
+                  headers={"X-Next-Page": ""})
+    _listed(opened=[_mr()]); _serve(5)
+    responses.put(f"{NOTES}/42", json={"id": 42})
+    for token, answer in (("tok", {"status": 401}), ("tok2", {"json": {"id": 2}})):
+        responses.get(f"{API}/user", match=[matchers.header_matcher({"PRIVATE-TOKEN": token})], **answer)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    first, second = GitLab(cfg), GitLab(cfg, token="tok2")
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        out = run_review_tick(second, State.load(cfg.state_path), FakeFeishu(), cfg, bots=[first, second])
+    assert (out["reviewed"], out["failed"]) == (reviewed, 1 - reviewed) and _note_writes() == writes

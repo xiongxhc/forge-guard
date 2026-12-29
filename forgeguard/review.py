@@ -297,10 +297,18 @@ def _replace_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab])
     # bots pick up an MR: the bot that wrote the note edits it.
     for note in gl.get_all(f"/projects/{pid}/merge_requests/{iid}/notes"):
         if str(note.get("body", "")).startswith(MARKER):
+            unknown = None
             for bot in bots:
-                if bot.user_id == note["author"]["id"]:
+                try:
+                    mine = bot.user_id == note["author"]["id"]
+                except GitLabError as e:  # an expired token concerns only its own notes
+                    unknown = e
+                    continue
+                if mine:
                     bot.put(f"/projects/{pid}/merge_requests/{iid}/notes/{note['id']}", body=body)
                     return True
+            if unknown:
+                raise unknown
     return False
 
 def _upsert_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) -> None:
@@ -552,10 +560,10 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
         for i, mr in enumerate(mrs):
             pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
             try:
-                project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
-                if project["path_with_namespace"] in cfg.exclude:
-                    continue
                 if not _done(state, cfg, mr):
+                    project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
+                    if project["path_with_namespace"] in cfg.exclude:
+                        continue
                     out[_review_mr(gl, state, feishu, cfg, project, mr, bots)] += 1
                 max_updated = max(max_updated, mr["updated_at"])
             except ReviewLimit as e:
@@ -574,7 +582,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                                   f"{waiting} MR(s) waiting will be reviewed then.", cfg))
                 merged_reviews = 0
                 break
-            except (RuntimeError, KeyError, GitLabError, requests.ReadTimeout) as e:
+            except (RuntimeError, KeyError, GitLabError, requests.RequestException) as e:
                 out["failed"] += 1
                 # Failure ≠ clean review: surface it once per MR head; the held
                 # cursor retries the review itself every tick.
@@ -686,11 +694,20 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if reason in ("truncated", "too large"):
             reason = f"the diff is {reason}"
         out["merged_unreviewed"] += 1
-        # Flags are set only after the Feishu post succeeds, so a failed
-        # post leaves the alert eligible for retry on the next tick.
-        fresh.append({**mr, "_reason": reason,
+        fresh.append({**mr, "_reason": reason, "_recent": recent,
                       "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0")})
         fresh_keys.append(key)
+
+    def tell(keys: list[str], title: str, lines: list, user: str | None = None) -> bool:
+        # Flagged only once the chat has taken it. A refused message must not end the run.
+        try:
+            feishu.notify_post(title, lines, at_gitlab_user=user)
+        except (RuntimeError, requests.RequestException):
+            return False
+        for key in keys:
+            state.flag_once(key)
+        return True
+
     if len(fresh) > 3:
         rows = []
         for mr in fresh[:15]:
@@ -708,22 +725,20 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if len(fresh) > 15:
             rows.append([{"tag": "text",
                           "text": f"…and {len(fresh) - 15} more"}])
-        feishu.notify_post(
-            f"⚠️ Merged without review: {len(fresh)} MRs", rows)
-        for key in fresh_keys:
-            state.flag_once(key)
-    else:
-        for mr, key in zip(fresh, fresh_keys):
-            feishu.notify_post(
-                f"⚠️ Merged without review: {mr['title']}",
-                [[{"tag": "text", "text": "MR: "},
-                  {"tag": "a", "text": f"!{mr['iid']}",
-                   "href": rebase_url(mr["web_url"], cfg.gitlab_url)}],
-                 [{"tag": "text", "text":
-                   f"Merged {mr['_merge_time']} into {mr['target_branch']}. "
-                   f"No recorded ForgeGuard review for head {mr['sha'][:8]}"
-                   + (f": {mr['_reason']}." if mr["_reason"] else ".")}]],
-                at_gitlab_user=mr["author"]["username"])
-            state.flag_once(key)
+        if tell(fresh_keys, f"⚠️ Merged without review: {len(fresh)} MRs", rows):
+            fresh = []
+    # One by one, also when the chat refused the list because of one of them.
+    for mr, key in zip(fresh, fresh_keys):
+        if not tell([key], f"⚠️ Merged without review: {mr['title']}",
+                    [[{"tag": "text", "text": "MR: "},
+                      {"tag": "a", "text": f"!{mr['iid']}",
+                       "href": rebase_url(mr["web_url"], cfg.gitlab_url)}],
+                     [{"tag": "text", "text":
+                       f"Merged {mr['_merge_time']} into {mr['target_branch']}. "
+                       f"No recorded ForgeGuard review for head {mr['sha'][:8]}"
+                       + (f": {mr['_reason']}." if mr["_reason"] else ".")}]],
+                    mr["author"]["username"]):
+            out["failed"] += 1
+            held = held or mr["_recent"]
     if not held:
         state.set_cursor(merged_key, max_updated)

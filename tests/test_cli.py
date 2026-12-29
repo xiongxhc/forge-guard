@@ -2,9 +2,10 @@ import fcntl
 import threading
 import pytest
 import responses
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from forgeguard.config import load_config
-from forgeguard.gitlab import GitLab
+from forgeguard.gitlab import GitLab, GitLabError
 from forgeguard.state import State
 from forgeguard.cli import main, run_sweep
 from tests.test_config import BASE
@@ -283,3 +284,24 @@ def test_brief_does_not_wait_for_the_state(tmp_path, monkeypatch):
         job = _in_background("brief")
         job.join(5)
         assert not job.is_alive()
+
+def test_failing_account_is_reported_once_and_the_others_still_run(tmp_path, monkeypatch, capsys):
+    _env(tmp_path, monkeypatch, FORGEGUARD_GITLAB_EXTRA_TOKENS="tok2")
+    fk, ran = FakeFeishu(), []
+    fk.notify = Mock(side_effect=[RuntimeError("feishu is down"), None, None])
+    monkeypatch.setattr("forgeguard.cli.Feishu", lambda cfg: fk)
+    def tick(gl, state, feishu, cfg, cursor_key, bots):
+        ran.append(cursor_key)
+        if broken and gl is bots[0]:
+            raise GitLabError(401, "/merge_requests")
+        return {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+    monkeypatch.setattr("forgeguard.review.run_review_tick", tick)
+    codes, reports = [], []
+    for broken in (True, True, True, False, True):
+        codes.append(main(["review"]))
+        reports.append(fk.notify.call_count)
+    assert ran == ["mr_updated_after", "mr_updated_after:1"] * 5
+    assert reports == [1, 2, 2, 2, 3]          # refused once, told, silent, recovered, told again
+    assert "account 1" in fk.notify.call_args.args[0] and "GitLab 401" in fk.notify.call_args.args[0]
+    assert codes == [1, 1, 1, 0, 1]            # a failed run stays visible to the service manager
+    assert "{'reviewed': 1, 'skipped_large': 0, 'failed': 1," in capsys.readouterr().out

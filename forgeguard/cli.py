@@ -1,6 +1,7 @@
 from __future__ import annotations
-import fcntl, os, sys
+import fcntl, os, sys, traceback
 from contextlib import contextmanager
+import requests
 from .config import Config, load_config
 from .feishu import Feishu
 from .gitlab import GitLab, GitLabError, rebase_url
@@ -136,13 +137,30 @@ def _run(command: str, cfg: Config) -> int:
         feishu = Feishu(cfg)
         total = {"reviewed": 0, "skipped_large": 0,
                  "failed": deliver_waiting(state, feishu, cfg, clients), "merged_unreviewed": 0}
+        status = 0
         for i, gl in enumerate(clients):
             key = "mr_updated_after" if i == 0 else f"mr_updated_after:{i}"
-            for k, v in run_review_tick(gl, state, feishu, cfg, cursor_key=key,
-                                         bots=clients).items():
+            flag = f"accountfail:{i}"
+            try:
+                out = run_review_tick(gl, state, feishu, cfg, cursor_key=key, bots=clients)
+            except Exception as e:  # the other accounts still get their turn
+                traceback.print_exc()
+                total["failed"] += 1
+                status = 1
+                try:
+                    if not state.flagged(flag):  # reported once, until the account works again
+                        feishu.notify(f"⚠️ review run of account {i + 1} of {len(clients)} failed: "
+                                      f"{type(e).__name__}: {str(e)[:160]} — will retry next tick")
+                        state.flag_once(flag)
+                except (RuntimeError, requests.RequestException):
+                    pass  # the chat is down as well: reported by a later run
+                continue
+            state.clear_flags(flag, flag)
+            for k, v in out.items():
                 total[k] += v
+        state.save(cfg.state_path)
         print(total)
-        return 0
+        return status
 
 if __name__ == "__main__":
     raise SystemExit(main())
