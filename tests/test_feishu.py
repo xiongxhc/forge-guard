@@ -93,4 +93,4 @@ def test_messages_with_the_same_key_carry_the_same_uuid(tmp_path):
     fk.notify("d")
     same, again, other, without = [json.loads(c.request.body).get("uuid") for c in responses.calls[1:]]
     assert same == again != other and without is None
-    assert len(same) <= 50                          # the longest Feishu takes
+    assert len(same) == 40                          # short, however long the key is
