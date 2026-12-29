@@ -2062,7 +2062,8 @@ def _review_with(tmp_path, changes, *answers, **env):
     _listed(opened=[_mr()]); _serve(5)
     responses.replace("GET", CHANGES, json={"changes": changes})
     fk = FakeFeishu()
-    with patch("forgeguard.review.run_claude", side_effect=list(answers)) as model:
+    with patch("forgeguard.review.run_claude",
+               side_effect=answers[0] if callable(answers[0]) else list(answers)) as model:
         run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
     return [c.args[0] for c in model.call_args_list], [b["body"] for b in _bodies("POST", "/notes")], fk
 
@@ -2173,3 +2174,97 @@ def test_context_can_be_cut_down_to_some_files():
         "The brief.\n\nThe rules.\n\nFull content of these changed files at the MR head commit:\n"
         "[1 changed file(s) omitted for size: big.py]\n\n==== b.py ====\nB\n\n")
     assert context.render(set()) == "The brief.\n\nThe rules.\n\n" and review.Context().render() == ""
+
+def _many(count):
+    return [{"new_path": f"src/a{i:02}.py", "diff": f"@@ -0,0 +1 @@\n+line{i:02} = 1\n"} for i in range(1, count + 1)]
+
+def _is_second(prompt):
+    return prompt.startswith("You previously reviewed")
+
+@responses.activate
+def test_large_change_is_reviewed_in_groups(tmp_path):
+    for i in range(1, 13):
+        responses.get(f"{API}/projects/7/repository/files/src%2Fa{i:02}.py/raw", body="content")
+    def answer(prompt):
+        if _is_second(prompt):
+            return {**_issues(("src/a02.py", "line02 = 1"), ("src/a12.py", "line12 = 1")), "summary": "Both parts."}
+        return _issues(("src/a02.py", "line02 = 1") if "+line02" in prompt else ("src/a12.py", "line12 = 1"))
+    prompts, notes, _ = _review_with(tmp_path, _many(12), answer)
+    *parts, second = sorted(prompts, key=lambda p: (_is_second(p), "+line01" not in p))
+    assert len(parts) == 2 and _is_second(second) and len(notes) == 1
+    for prompt, own, others in ((parts[0], range(1, 11), range(11, 13)), (parts[1], range(11, 13), range(1, 11))):
+        assert all(f"+line{i:02} = 1" in prompt and f"==== src/a{i:02}.py ====" in prompt for i in own)
+        assert not any(f"+line{i:02} = 1" in prompt or f"==== src/a{i:02}.py ====" in prompt for i in others)
+        assert ("Other files changed in this merge request, reviewed separately: "
+                + ", ".join(f"src/a{i:02}.py" for i in others) + "\n") in prompt
+    assert all(f"+line{i:02} = 1" in second for i in range(1, 13)) and "Other files changed" not in second
+    assert '"src/a02.py"' in second and '"src/a12.py"' in second and "whole merge request" in second
+    assert "Both parts." in notes[0] and "a02.py:1" in notes[0] and "a12.py:1" in notes[0]
+
+@responses.activate
+def test_groups_keep_the_ten_most_severe_findings(tmp_path):
+    def answer(prompt):
+        found = _issues(*[("src/a01.py", "")] * (12 if _is_second(prompt) else 4))
+        for issue, severity in zip(found["issues"], ["low", "medium", "high", "low"] * 3):
+            issue["severity"] = severity
+        return found
+    prompts, notes, _ = _review_with(tmp_path, _many(25), answer)
+    assert len(prompts) == 4 and next(filter(_is_second, prompts)).count('"severity": ') == 12
+    assert [line.split("**")[1] for line in notes[0].splitlines() if line.startswith("- ")] == (
+        ["high"] * 3 + ["medium"] * 3 + ["low"] * 4)
+
+@responses.activate
+def test_limit_in_one_group_pauses_the_run(tmp_path):
+    def answer(prompt):
+        if "+line11" in prompt:
+            raise ClaudeLimit(None)
+        return ISSUES
+    prompts, notes, fk = _review_with(tmp_path, _many(25), answer)
+    assert len(prompts) == 3 and notes == [] and fk.posts == []
+    assert len(fk.sent) == 1 and "paused" in fk.sent[0][0]
+    assert not [k for k in State.load(str(tmp_path / "s.json")).d["cursors"] if k.startswith(("verdict:", "reviewed:"))]
+
+@responses.activate
+def test_files_without_a_diff_make_no_groups_of_their_own(tmp_path):
+    blank = [{"new_path": f"img/{i}.png", "diff": ""} for i in range(30)]
+    prompts, _, _ = _review_with(tmp_path, _many(3) + blank, CLEAN_VERDICT)
+    assert len(prompts) == 1 and "+++ img/29.png" in prompts[0] and "Other files changed" not in prompts[0]
+    responses.reset()
+    prompts, _, _ = _review_with(tmp_path / "2", _many(12) + blank, lambda prompt: CLEAN_VERDICT)
+    assert len(prompts) == 2 and all("img/29.png" in p and "+++ img/29.png" not in p for p in prompts)
+
+@responses.activate
+def test_clean_groups_give_one_clean_note_with_their_summaries(tmp_path):
+    def answer(prompt):
+        return {**CLEAN_VERDICT, "summary": "First." if "+line01" in prompt else "Second. " + "x" * 900,
+                "tests_opinion": "Tested." if "+line01" in prompt else "None needed."}
+    prompts, notes, fk = _review_with(tmp_path, _many(12), answer)
+    assert len(prompts) == 2 and "review — clean" in notes[0]
+    assert ("First. Second. " + "x" * 900)[:600] in notes[0].splitlines()
+    assert "_Tests: Tested. None needed._" in notes[0] and _titles(fk) == ["✅ Approved: mr 5"]
+
+@responses.activate
+def test_groups_run_four_at_a_time_and_stop_at_a_limit(tmp_path):
+    running, most, limit = [], [], True
+    def answer(prompt):
+        running.append(1); most.append(len(running))
+        time.sleep(0 if limit and "+line11" in prompt else 0.2)
+        running.pop()
+        if limit:                                    # another failure must not hide the limit
+            raise ClaudeLimit(None) if "+line11" in prompt else RuntimeError("timed out")
+        return CLEAN_VERDICT
+    prompts, notes, fk = _review_with(tmp_path, _many(80), answer)
+    assert len(prompts) < 8 and notes == [] and "paused" in fk.sent[0][0]
+    responses.reset(); limit = False
+    prompts, notes, _ = _review_with(tmp_path / "2", _many(80), answer)
+    assert len(prompts) == 8 and len(notes) == 1 and max(most) == 4
+
+@responses.activate
+def test_one_clean_group_does_not_hide_the_findings_of_another(tmp_path):
+    changes = _many(10) + [{"new_path": f"web/b{i}.ts", "diff": "@@ -0,0 +1 @@\n+let b = 1\n"} for i in range(2)]
+    def answer(prompt):
+        return CLEAN_VERDICT if "+line01" in prompt and not _is_second(prompt) else _issues(("web/b1.ts", "let b = 1"))
+    prompts, notes, fk = _review_with(tmp_path, changes, answer)
+    assert len(prompts) == 3 and "web/b1.ts:1" in notes[0] and _titles(fk) == ["📝 Review: mr 5 — 1 issue(s)"]
+    first = {("Python:" in p, "TypeScript and React:" in p) for p in prompts if not _is_second(p)}
+    assert first == {(True, False), (False, True)}            # each group with the checklist of its own files
