@@ -1330,8 +1330,10 @@ def test_incomplete_answer_is_not_kept_as_a_finished_review(tmp_path):
     cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
     st, fk = State.load(cfg.state_path), FakeFeishu()
     with patch("forgeguard.review.run_claude", side_effect=[{"verdict": "clean"}, CLEAN_VERDICT]):
-        assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
-        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+        with _at("2026-08-07T12:00:00Z"):
+            assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+        with _at("2026-08-07T12:05:00Z"):
+            assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
 
 def test_waiting_reviews_are_delivered_once_before_the_runs(tmp_path, monkeypatch, capsys):
     for k, v in dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"),
@@ -2491,3 +2493,64 @@ def test_answers_are_on_disk_before_anything_else_happens(tmp_path):
     fk.notify = lambda text, **kwargs: on_disk.append(kept())
     run(_fails(SECOND))
     assert on_disk == [["trying:7:5"]]
+
+def _minute(m):
+    return f"2026-08-{7 + m // 1440:02}T{m // 60 % 24:02}:{m % 60:02}:00Z"
+
+@responses.activate
+def test_pause_between_the_tries_of_one_version_grows(tmp_path):
+    run, fk, kept = _open_change(tmp_path, 1)
+    tried = [m for m in range(0, 1000, 5) if run(_fails("+line01"), _minute(m))[0]]
+    assert tried == [0, 5, 20, 80, 320, 560, 800]            # 5 minutes, 15, 1 hour, then every 4 hours
+    assert len([text for text, _ in fk.sent if "review failed" in text]) == 1
+    assert "review failed" in fk.sent[0][0] and "next tick" not in fk.sent[0][0]
+    asked, out = run(_fails("+line01"), _minute(1000), sha="head2")
+    assert len(asked) == 1 and out["failed"] == 1            # a new version starts from the beginning
+    assert [len(run(_fails("+line01"), _minute(m), sha="head2")[0]) for m in (1004, 1005)] == [0, 1]
+    assert run(lambda prompt: CLEAN_VERDICT, _minute(1020), sha="head2")[1]["reviewed"] == 1 and kept() == []
+
+@responses.activate
+def test_resting_change_is_not_forgotten_when_others_go_on(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(opened=[_mr(5), _mr(6, updated_at="2026-08-07T11:00:00Z")]); _serve(5); _serve(6, diff="+ other")
+    def tick(answer, minute, account="mr_updated_after"):
+        with _at(_minute(minute)), patch("forgeguard.review.run_claude", side_effect=answer) as model:
+            out = run_review_tick(GitLab(cfg), st, fk, cfg, cursor_key=account)
+        return model.call_count, out["reviewed"], out["failed"], st.get_cursor(account)
+    fails = _fails("+ hello")
+    st.set_cursor("second", BASELINE)
+    assert tick(fails, 720) == (3, 1, 1, BASELINE)                 # the other one gets both its checks
+    assert tick(fails, 720, "second") == (0, 0, 0, BASELINE)       # the other accounts do not pay again
+    assert tick(fails, 724) == (0, 0, 0, BASELINE)                 # keeps its place in the list
+    assert tick(lambda prompt: CLEAN_VERDICT, 725) == (1, 1, 0, "2026-08-07T11:00:00Z")
+
+@pytest.mark.parametrize("answer, title", [
+    (lambda prompt: CLEAN_VERDICT, "🔎 Reviewed after merge: mr 5, no issues"),
+    (_fails("+line01"), "⚠️ Merged without review: mr 5")])
+@responses.activate
+def test_merged_change_does_not_wait_for_the_pause_to_end(tmp_path, answer, title):
+    run, fk, kept = _open_change(tmp_path, 1)
+    assert [len(run(_fails("+line01"), _minute(m))[0]) for m in (720, 725, 740, 800)] == [1] * 4
+    assert len(run(answer, _minute(805), merged=True)[0]) == 1       # as soon as today, not in four hours
+    assert _titles(fk) == [title] and kept() == []
+
+@pytest.mark.parametrize("failure", [{"status": 502}, {"body": requests.ConnectionError("down")}])
+@responses.activate
+def test_failure_of_gitlab_makes_no_pause(tmp_path, failure):
+    run, _, kept = _open_change(tmp_path, 1)
+    cfg, st, fk = _scan(tmp_path)
+    responses.reset(); _listed(opened=[_mr()]); responses.get(CHANGES, **failure)
+    with _at(_minute(720)):
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+    assert kept() == [] and run(lambda prompt: CLEAN_VERDICT, _minute(721))[1]["reviewed"] == 1
+
+@responses.activate
+def test_what_is_known_of_a_change_that_was_closed_goes_after_a_week(tmp_path):
+    run, fk, kept = _open_change(tmp_path, 1)
+    run(_fails("+line01"), _minute(720))
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    for days, left in ((7, ["trying:7:5"]), (8, [])):
+        responses.reset(); _listed()
+        with _at(_minute(720 + days * 1440)):
+            run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+        assert kept() == left

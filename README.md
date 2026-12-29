@@ -51,7 +51,10 @@ template.
   most severe. This takes one reviewer call per group instead of one per MR, and
   there are at most twelve groups: above about 100 files they get larger instead.
   When a group or the second pass over all groups fails, it is tried once more
-  before the review counts as failed.
+  before the review counts as failed. A failed review is tried again after 5
+  minutes, 15 minutes, 1 hour and then every 4 hours, until it works or a new
+  version comes. Answers that are already there are kept meanwhile, so only the
+  missing ones are asked for again.
   Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also
@@ -72,7 +75,8 @@ template.
   truncated, can no longer be read, or the review failed — the author gets
   one merged-without-review message with the reason. The state file keeps
   apart, per MR version, what was reviewed, what is reviewed but still
-  waiting to be posted, and what gets no review and why; no entry
+  waiting to be posted, what failed and is tried again later, and what gets
+  no review and why; no entry
   means nothing was done yet. The model subprocess runs with a
   credential-scrubbed environment (no `FORGEGUARD_*` or secret-shaped
   variables). Codex also runs without shell, multi-agent, web-search, or local

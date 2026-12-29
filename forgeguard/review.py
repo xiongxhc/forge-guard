@@ -80,6 +80,7 @@ RULES_FILES = (".forgeguard.md", "CLAUDE.md")
 RULES_CAP = 16_000       # bytes of the rules file injected into the prompt
 FILE_CAP = 100_000       # per-file content cap in files mode
 MERGED_REVIEWS = 5       # reviews of already merged MRs per run
+PAUSES = (5, 15, 60, 240)  # minutes until a failed review of the same version is tried again
 
 def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     # Context is advisory: any fetch failure degrades the review to less
@@ -501,9 +502,21 @@ def _review_all(run, prompts: dict[str, str], cfg: Config, answers: dict[str, di
         raise next((e for e in errors if isinstance(e, ReviewLimit)), errors[0])
 
 def _trying(state: State, mr: dict) -> dict:
-    # What there is of a version whose review is not finished: the answers so far, by their prompt.
+    # What there is of a version whose review is not finished: the answers so far, by their
+    # prompt, how often it failed, and from when on it is tried again.
     known = json.loads(state.get_cursor(f"trying:{mr['project_id']}:{mr['iid']}") or "{}")
-    return known if known.get("sha") == mr["sha"] else {"sha": mr["sha"], "answers": {}}
+    return known if known.get("sha") == mr["sha"] else {
+        "sha": mr["sha"], "answers": {}, "failed": 0, "next": datetime.now(timezone.utc).isoformat()}
+
+def _resting(state: State, mr: dict) -> bool:
+    trying = _trying(state, mr)
+    return trying["failed"] > 0 and datetime.now(timezone.utc) < _event_time(trying["next"])
+
+def _rest(state: State, mr: dict) -> None:
+    trying = _trying(state, mr)
+    pause = timedelta(minutes=PAUSES[min(trying["failed"], len(PAUSES) - 1)])
+    trying |= {"failed": trying["failed"] + 1, "next": (datetime.now(timezone.utc) + pause).isoformat()}
+    state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
 
 def _severity(issue: dict) -> int:
     # An unknown word comes first, so that it is never the one that is left out.
@@ -653,8 +666,13 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
             gl, pid, sha, files, max(0, cfg.context_cap_bytes - size),
             brief=load_brief(cfg, project["path_with_namespace"]))
             if cfg.review_mode == "files" else Context())
+        version = {**mr, "sha": sha}
         try:
-            v = _judge(state, cfg, {**mr, "sha": sha}, files, context)
+            v = _judge(state, cfg, version, files, context)
+        except RuntimeError as e:
+            if not isinstance(e, ReviewLimit):  # that pauses all reviews
+                _rest(state, version)
+            raise
         finally:
             state.save(cfg.state_path)  # the answers so far are paid for
         v["issues"] = [_with_line(i, files) for i in v["issues"]]
@@ -724,11 +742,18 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
     max_updated = cursor or ""
     projects: dict[int, dict] = {}
     merged_reviews = MERGED_REVIEWS
+    now, resting = datetime.now(timezone.utc), False
+    for key in [k for k in state.d["cursors"] if k.startswith("trying:")]:
+        if now - _event_time(json.loads(state.get_cursor(key))["next"]) > timedelta(days=7):
+            state.drop_cursor(key)  # closed meanwhile, or out of reach
     try:
         for i, mr in enumerate(mrs):
             pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
             try:
                 if not _done(state, cfg, mr):
+                    if _resting(state, mr):
+                        resting = True  # it failed a short while ago, and stays in the list
+                        continue
                     project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
                     if project["path_with_namespace"] in cfg.exclude:
                         continue
@@ -762,9 +787,9 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                            if mr.get("web_url") else f"{pid}!{iid}")
                     feishu.notify(rewrite_gitlab_links(
                         f"⚠️ review failed: {url} — {type(e).__name__}: "
-                        f"{str(e)[:160]} — will retry next tick", cfg), once=key)
+                        f"{str(e)[:160]} — will be tried again", cfg), once=key)
                 continue
-        if max_updated and out["failed"] == 0:
+        if max_updated and out["failed"] == 0 and not resting:
             state.set_cursor(cursor_key, max_updated)
         _check_merged_without_review(gl, state, feishu, cfg, cursor_key, out, bots, merged_reviews)
     finally:
