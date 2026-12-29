@@ -4,7 +4,7 @@ from urllib.parse import parse_qs, urlsplit
 from forgeguard.config import load_config
 from forgeguard.gitlab import GitLab
 from forgeguard.state import State
-from forgeguard.cli import run_sweep
+from forgeguard.cli import main, run_sweep
 from tests.test_config import BASE
 
 API = "https://gitlab.example.com/api/v4"
@@ -223,3 +223,16 @@ def test_merge_without_mr_batches_over_three(tmp_path):
     assert {"tag": "at", "user_id": "ou_bob"} in flat                 # mapped author @-mentioned
     assert any(s.get("text", "").startswith("@carol") for s in flat)  # unmapped named
     assert any("fix 4" in s.get("text", "") for s in flat)            # commit titles present
+
+def test_review_gives_every_run_all_bot_accounts(tmp_path, monkeypatch):
+    for k, v in dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"),
+                     FORGEGUARD_GITLAB_EXTRA_TOKENS="tok2").items():
+        monkeypatch.setenv(k, v)
+    seen = []
+    def fake(gl, state, feishu, cfg, cursor_key, bots):
+        seen.append((gl, bots))
+        return {"reviewed": 0, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+    monkeypatch.setattr("forgeguard.review.run_review_tick", fake)
+    assert main(["review"]) == 0
+    assert [gl.s.headers["PRIVATE-TOKEN"] for gl, _ in seen] == ["tok", "tok2"]
+    assert all(bots == [gl for gl, _ in seen] for _, bots in seen)

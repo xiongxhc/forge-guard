@@ -291,18 +291,20 @@ def _warn_near_limit(state: State, feishu, cfg: Config) -> None:
                       f"usage limit — it resets at {fmt_reset(resets)}. If it hits 100%, "
                       f"reviews pause and resume automatically after the reset.")
 
-def _upsert_note(gl: GitLab, pid: int, iid: int, body: str) -> None:
+def _replace_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) -> bool:
+    # Only its author may edit a note, and overlapping token views let any of our
+    # bots pick up an MR: the bot that wrote the note edits it.
     for note in gl.get_all(f"/projects/{pid}/merge_requests/{iid}/notes"):
         if str(note.get("body", "")).startswith(MARKER):
-            gl.put(f"/projects/{pid}/merge_requests/{iid}/notes/{note['id']}", body=body)
-            return
-    gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=body)
+            for bot in bots:
+                if bot.user_id == note["author"]["id"]:
+                    bot.put(f"/projects/{pid}/merge_requests/{iid}/notes/{note['id']}", body=body)
+                    return True
+    return False
 
-def _replace_note(gl: GitLab, pid: int, iid: int, body: str) -> None:
-    for note in gl.get_all(f"/projects/{pid}/merge_requests/{iid}/notes"):
-        if str(note.get("body", "")).startswith(MARKER):
-            gl.put(f"/projects/{pid}/merge_requests/{iid}/notes/{note['id']}", body=body)
-            return
+def _upsert_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) -> None:
+    if not _replace_note(gl, pid, iid, body, bots):
+        gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=body)
 
 def _render_note(v: dict) -> str:
     lines = [MARKER, f"**forge-guard review — {v['verdict']}**", "", v["summary"], ""]
@@ -312,7 +314,9 @@ def _render_note(v: dict) -> str:
     return "\n".join(lines)
 
 def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
-                    cursor_key: str = "mr_updated_after") -> dict:
+                    cursor_key: str = "mr_updated_after",
+                    bots: list[GitLab] | None = None) -> dict:
+    bots = bots or [gl]
     out = {"reviewed": 0, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
     params = {"scope": "all", "state": "opened"}
     cursor = state.get_cursor(cursor_key)
@@ -355,7 +359,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                     # is rewritten so a stale verdict doesn't stand.
                     _replace_note(gl, pid, iid, f"{MARKER}\nMR not reviewed: GitLab truncated "
                                   f"the diff (content for {coverage} changed files) — too "
-                                  f"large for the API to serve in full.")
+                                  f"large for the API to serve in full.", bots)
                     if state.flag_once(f"skiplarge:{pid}:{iid}"):
                         feishu.notify_post(
                             f"⚠️ Review skipped: {mr['title']} — GitLab truncated the diff",
@@ -376,12 +380,12 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                     if full:
                         _upsert_note(gl, pid, iid, f"{MARKER}\nMR too large for auto-review "
                                      f"even with `{cfg.full_review_label}` ({size} bytes > "
-                                     f"{cap} hard cap).")
+                                     f"{cap} hard cap).", bots)
                     else:
                         _upsert_note(gl, pid, iid, f"{MARKER}\nMR too large for auto-review "
                                      f"({size} bytes > {cap} cap). Add the label "
                                      f"`{cfg.full_review_label}` to request a full review "
-                                     f"anyway (up to {cfg.diff_cap_full} bytes).")
+                                     f"anyway (up to {cfg.diff_cap_full} bytes).", bots)
                         # Alert once per MR, not per push: the note carries the
                         # instructions; a labelled MR takes the review path.
                         if state.flag_once(f"skiplarge:{pid}:{iid}"):
@@ -399,25 +403,33 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                                 at_gitlab_user=mr["author"]["username"])
                     out["skipped_large"] += 1
                 else:
-                    # The diff spends the same budget: a big (labelled) diff
-                    # leaves less room for file content, so the total prompt
-                    # stays bounded instead of stacking both caps.
-                    budget = max(0, cfg.context_cap_bytes - len(diff.encode()))
-                    context = (_build_context(
-                        gl, pid, sha, files, budget,
-                        brief=load_brief(cfg, project["path_with_namespace"]))
-                        if cfg.review_mode == "files" else "")
-                    v = run_reviewer(PROMPT.format(
-                        title=mr["title"], target=mr["target_branch"],
-                        description=mr.get("description") or "",
-                        context=context, diff=diff), cfg)
-                    _clear_unknown_limit(state, cfg)
-                    if v["verdict"] != "clean" and v.get("issues"):
-                        v = run_reviewer(SKEPTIC_PROMPT.format(
-                            issues=json.dumps(v["issues"], ensure_ascii=False),
+                    # A finished review is kept until its note and chat message are out, so a
+                    # failed post is retried without paying for the same review again.
+                    verdict_key = f"verdict:{pid}:{iid}"
+                    saved = json.loads(state.get_cursor(verdict_key) or "{}")
+                    if saved.get("sha") == sha:
+                        v = saved["verdict"]
+                    else:
+                        # The diff spends the same budget: a big (labelled) diff
+                        # leaves less room for file content, so the total prompt
+                        # stays bounded instead of stacking both caps.
+                        budget = max(0, cfg.context_cap_bytes - len(diff.encode()))
+                        context = (_build_context(
+                            gl, pid, sha, files, budget,
+                            brief=load_brief(cfg, project["path_with_namespace"]))
+                            if cfg.review_mode == "files" else "")
+                        v = run_reviewer(PROMPT.format(
+                            title=mr["title"], target=mr["target_branch"],
+                            description=mr.get("description") or "",
                             context=context, diff=diff), cfg)
                         _clear_unknown_limit(state, cfg)
-                    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(v), cfg))
+                        if v["verdict"] != "clean" and v.get("issues"):
+                            v = run_reviewer(SKEPTIC_PROMPT.format(
+                                issues=json.dumps(v["issues"], ensure_ascii=False),
+                                context=context, diff=diff), cfg)
+                            _clear_unknown_limit(state, cfg)
+                        state.set_cursor(verdict_key, json.dumps({"sha": sha, "verdict": v}))
+                    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(v), cfg), bots)
                     if v["verdict"] == "clean":
                         try:
                             gl.post(f"/projects/{pid}/merge_requests/{iid}/approve")
@@ -442,6 +454,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                     if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
                         feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
                                       f"add to forge-guard-usermap.json to enable @mentions")
+                    state.drop_cursor(verdict_key)
                     out["reviewed"] += 1
                     if cfg.review_provider == "claude":
                         _warn_near_limit(state, feishu, cfg)
