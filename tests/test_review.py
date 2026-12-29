@@ -1865,3 +1865,23 @@ def test_short_alert_is_its_own_message_and_follows_only_a_refusal(tmp_path):
     key, long = "noreview:7:5:head1", "⚠️ Merged without review: mr 5"
     assert [(c.args[0], c.kwargs["once"]) for c in fk.notify_post.call_args_list] == [
         (long, key), (long, key), ("⚠️ Merged without review: !5", f"{key}:short")]
+
+@pytest.mark.parametrize("error, given_up", [
+    (RuntimeError("feishu send error: 230028"), True),
+    (requests.ConnectionError("no route"), False)])
+@responses.activate
+def test_alert_is_given_up_after_a_day_of_refusals_but_not_of_silence(tmp_path, capsys, error, given_up):
+    cfg, st, fk = _scan(tmp_path)
+    st.set_cursor("reviewed:7:6", "head1"); _serve(5, diff="x" * 400_000)
+    works, fk.notify_post = fk.notify_post, Mock(side_effect=error)
+    def run(newest):
+        _listed(merged=[_merged(6, at=newest), _merged(5)])
+        failed = run_review_tick(GitLab(cfg), st, fk, cfg)["failed"]
+        responses.remove("GET", f"{API}/merge_requests")
+        return failed, st.get_cursor("mr_updated_after:merged") == newest
+    assert [run(t) for t in ("2026-08-09T12:00:00Z", "2026-08-10T11:00:00Z")] == [(1, False)] * 2
+    assert run("2026-08-10T12:00:00Z") == ((0, True) if given_up else (1, False))
+    assert ("/merge_requests/5" in capsys.readouterr().err) == given_up
+    fk.notify_post = works; run("2026-08-10T13:00:00Z")
+    assert _titles(fk) == ([] if given_up else ["⚠️ Merged without review: mr 5"])
+    assert not [k for k in st.d["cursors"] if k.startswith("failing:")]

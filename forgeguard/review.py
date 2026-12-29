@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, re, shutil, subprocess, tempfile
+import json, os, re, shutil, subprocess, sys, tempfile
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -720,6 +720,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             return e
         for key in keys:
             state.flag_once(key)
+            state.drop_cursor(f"failing:{key}")
         return None
 
     if len(fresh) > 3:
@@ -756,7 +757,12 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         error = tell([key], f"⚠️ Merged without review: {mr['title']}", lines, user)
         if isinstance(error, RuntimeError):  # some titles are refused for good
             error = tell([key], f"⚠️ Merged without review: !{mr['iid']}", lines, user, ":short")
-        if error:
+        if isinstance(error, RuntimeError) and not hold(key):
+            print(f"alert given up after a day: {rebase_url(mr['web_url'], cfg.gitlab_url)}: {error}",
+                  file=sys.stderr)
+            state.flag_once(key)
+            state.drop_cursor(f"failing:{key}")
+        elif error:
             out["failed"] += 1
             held = True
     if not held:
