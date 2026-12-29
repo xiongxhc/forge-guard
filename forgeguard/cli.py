@@ -1,6 +1,7 @@
 from __future__ import annotations
 import fcntl, os, sys, traceback
 from contextlib import contextmanager
+from datetime import datetime, timedelta, timezone
 import requests
 from .config import Config, load_config
 from .feishu import Feishu
@@ -147,14 +148,19 @@ def _run(command: str, cfg: Config) -> int:
                 traceback.print_exc()
                 total["failed"] += 1
                 status = 1
-                try:
-                    if not state.flagged(flag):  # reported once, until the account works again
+                now, last = datetime.now(timezone.utc), state.get_cursor(flag)
+                # Reported once until the account works again, and at most once an hour if it
+                # comes and goes: a run after that hour still reports a failure that lasts.
+                if not state.flagged(flag) and (
+                        not last or now - datetime.fromisoformat(last) >= timedelta(hours=1)):
+                    try:
                         feishu.notify(f"⚠️ review run of account {i + 1} of {len(clients)} failed: "
                                       f"{type(e).__name__}: {str(e)[:160]} — will retry next tick",
-                                      once=flag)  # at most one an hour if it comes and goes
+                                      once=f"{flag}:{last}")  # a new key for every report
                         state.flag_once(flag)
-                except (RuntimeError, requests.RequestException):
-                    pass  # the chat is down as well: reported by a later run
+                        state.set_cursor(flag, now.isoformat())
+                    except (RuntimeError, requests.RequestException):
+                        pass  # the chat is down as well: reported by a later run
                 continue
             state.clear_flags(flag, flag)
             for k, v in out.items():

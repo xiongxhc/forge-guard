@@ -2,7 +2,8 @@ import fcntl
 import threading
 import pytest
 import responses
-from unittest.mock import Mock
+from datetime import datetime, timedelta
+from unittest.mock import Mock, patch
 from urllib.parse import parse_qs, urlsplit
 from forgeguard.config import load_config
 from forgeguard.gitlab import GitLab, GitLabError
@@ -19,6 +20,14 @@ class FakeFeishu:
     def notify(self, text, at_gitlab_user=None, once=None): self.sent.append((text, at_gitlab_user))
     def notify_post(self, title, lines, at_gitlab_user=None, once=None):
         self.posts.append((title, lines, at_gitlab_user))
+
+def clock(now):
+    # datetime for a run that takes place at this time.
+    class Clock(datetime):
+        @classmethod
+        def now(cls, tz=None):
+            return cls.fromisoformat(now).astimezone(tz)
+    return Clock
 
 def _project_fixtures(tip):
     responses.get(f"{API}/projects", json=[
@@ -297,12 +306,38 @@ def test_failing_account_is_reported_once_and_the_others_still_run(tmp_path, mon
         return {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
     monkeypatch.setattr("forgeguard.review.run_review_tick", tick)
     codes, reports = [], []
-    for broken in (True, True, True, False, True):
-        codes.append(main(["review"]))
+    for broken, now in ((True, "12:00"), (True, "12:05"), (True, "12:10"), (False, "12:15"), (True, "13:05")):
+        with patch("forgeguard.cli.datetime", clock(f"2026-08-07T{now}:00Z")):
+            codes.append(main(["review"]))
         reports.append(fk.notify.call_count)
     assert ran == ["mr_updated_after", "mr_updated_after:1"] * 5
     assert reports == [1, 2, 2, 2, 3]          # refused once, told, silent, recovered, told again
     assert "account 1" in fk.notify.call_args.args[0] and "GitLab 401" in fk.notify.call_args.args[0]
-    assert {c.kwargs.get("once") for c in fk.notify.call_args_list} == {"accountfail:0"}
+    refused, first, second = [c.kwargs["once"] for c in fk.notify.call_args_list]
+    assert refused == first != second          # it may have arrived; the next report is a new message
     assert codes == [1, 1, 1, 0, 1]            # a failed run stays visible to the service manager
     assert "{'reviewed': 1, 'skipped_large': 0, 'failed': 1," in capsys.readouterr().out
+
+@pytest.mark.parametrize("works, told", [
+    (lambda minute: minute == 5, [0, 60]),               # one good run, then broken for good
+    (lambda minute: minute % 10 == 5, [0, 60, 120])])    # comes and goes: at most one an hour
+def test_account_that_fails_for_good_is_reported_after_an_earlier_report(tmp_path, monkeypatch, works, told):
+    _env(tmp_path, monkeypatch)
+    fk, sent = FakeFeishu(), {}
+    monkeypatch.setattr("forgeguard.cli.Feishu", lambda cfg: fk)
+    arrived = []
+    def notify(text, at_gitlab_user=None, once=None):
+        if minute - sent.get(once, -60) >= 60:           # Feishu drops a key it had within the hour
+            sent[once] = minute
+            arrived.append(minute)
+    fk.notify = notify
+    def tick(*args, **kwargs):
+        if works(minute):
+            return {"reviewed": 0, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+        raise GitLabError(401, "/merge_requests")
+    monkeypatch.setattr("forgeguard.review.run_review_tick", tick)
+    for minute in range(0, 125, 5):
+        now = datetime.fromisoformat("2026-08-07T12:00:00Z") + timedelta(minutes=minute)
+        with patch("forgeguard.cli.datetime", clock(now.isoformat())):
+            main(["review"])
+    assert arrived == told

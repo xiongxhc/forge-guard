@@ -1,5 +1,4 @@
 import json, re, time, pytest, requests, responses
-from datetime import datetime
 from pathlib import Path
 from urllib.parse import parse_qs
 from unittest.mock import Mock, patch
@@ -11,7 +10,7 @@ from forgeguard import review
 from forgeguard.cli import main
 from forgeguard.review import ClaudeLimit, deliver_waiting, run_claude, run_review_tick
 from tests.test_config import BASE
-from tests.test_cli import FakeFeishu
+from tests.test_cli import FakeFeishu, clock
 
 API = "https://gitlab.example.com/api/v4"
 
@@ -1347,12 +1346,7 @@ def _titles(fk):
     return [title for title, _, _ in fk.posts]
 
 def _at(now):
-    # The time it is during a run.
-    class Clock(datetime):
-        @classmethod
-        def now(cls, tz=None):
-            return cls.fromisoformat(now).astimezone(tz)
-    return patch("forgeguard.review.datetime", Clock)
+    return patch("forgeguard.review.datetime", clock(now))
 
 @pytest.mark.parametrize("answer, held", [
     ({"status": 503}, True), ({"status": 429}, True), ({"body": requests.ConnectionError("down")}, True),
