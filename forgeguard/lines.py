@@ -66,6 +66,8 @@ def _find(hunks: list[list[_Line]], code: str, parts: bool) -> list[int | None]:
 def find_line(diff: str, quote: str) -> int | None:
     """The line, in the new file, of code quoted from its diff. None when the quote is not
     there or could mean more than one place: no line is better than a wrong one."""
+    if len(re.findall(r"\w", quote)) < 3:
+        return None  # a bracket alone could be any bracket
     lines = [line.strip() for line in quote.split("\n") if line.strip()]
     signs = {line[0] for line in lines} & {"+", "-"}
     codes = [("\n".join(lines), not signs)]

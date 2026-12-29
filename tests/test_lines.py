@@ -15,7 +15,7 @@ def test_quote_may_mix_new_and_unchanged_lines(): assert find_line(DIFF, " conte
 def test_blank_lines_and_line_ends_do_not_matter():
     assert find_line("@@ -0,0 +1,4 @@\n+a = 1\r\n+\r\n+b = 2\r\n+c = 3\r\n\\ No newline at end of file", "a = 1\nb = 2") == 1
 def test_form_feed_does_not_shift_the_numbers():
-    assert find_line("@@ -0,0 +1,2 @@\n+a\x0cb\u2028c\n+d = 1\n", "d = 1") == 2
+    assert find_line("@@ -0,0 +1,2 @@\n+a\x0cb\u2028c\n+done = 1\n", "done = 1") == 2
 def test_file_header_is_not_code():
     assert find_line("--- a/x.py\n+++ b/x.py\n@@ -1 +1 @@\n-a\n+b\n", "++ b/x.py") is None
 
@@ -90,6 +90,12 @@ def test_part_that_was_in_the_replaced_line_too_is_found():
     ("@@ -1,2 +1 @@\n a()\n-x = user.getName()\n@@ -30 +29 @@\n+y = user.getName() + 1\n", "user.getName()"),
     # The minus is the sign of the removed line, not the one in the new line.
     ("@@ -1,3 +1,3 @@\n-count(items)\n a()\n b()\n+total = all - count(items)\n", "-count(items)"),
-    ("@@ -1 +1,2 @@\n a()\n+\n", "+")])                                    # an empty line
+    ("@@ -1,2 +1,2 @@\n a()\n-old_value\n+\n", "-old_value\n+")])           # replaced by an empty line
 def test_removed_or_empty_line_does_not_link_to_a_new_one(diff, quote):
     assert find_line(diff, quote) is None
+
+@pytest.mark.parametrize("quote, line", [
+    ("}", None), ("+}", None), ("});", None), ("i++;", None), ("x1 {", None),      # any such line could be meant
+    ("end", 6), ("a, bc", 7)])
+def test_quote_needs_three_letters_or_digits(quote, line):
+    assert find_line("@@ -0,0 +1,7 @@\n+}\n+});\n+i++;\n+x1 {\n+\n+end\n+a, bc\n", quote) == line
