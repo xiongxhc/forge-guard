@@ -50,7 +50,8 @@ template.
   second pass then judges all findings together, and the note keeps the ten
   most severe. This takes one reviewer call per group instead of one per MR, and
   there are at most twelve groups: above about 100 files they get larger instead.
-  A group that fails is tried once more before the review counts as failed.
+  When a group or the second pass over all groups fails, it is tried once more
+  before the review counts as failed.
   Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also

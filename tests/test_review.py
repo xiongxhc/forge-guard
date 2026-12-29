@@ -2291,3 +2291,39 @@ def test_limit_on_the_second_try_of_a_group_pauses_the_run(tmp_path):
         return CLEAN_VERDICT
     prompts, notes, fk = _review_with(tmp_path, _many(25), answer)
     assert len(prompts) == 4 and notes == [] and len(fk.sent) == 1 and "paused" in fk.sent[0][0]
+
+@pytest.mark.parametrize("files, second_check, second_runs, outcome", [
+    (25, [RuntimeError("timed out"), ISSUES], 2, "posted"),
+    (25, [RuntimeError("timed out"), RuntimeError("timed out"), ISSUES], 2, "review failed"),
+    (25, [RuntimeError("timed out"), ClaudeLimit(None), ISSUES], 2, "paused"),
+    (25, [ClaudeLimit(None), ISSUES], 1, "paused"),
+    (3, [RuntimeError("timed out"), ISSUES], 1, "review failed")])      # one group: the next run tries again
+@responses.activate
+def test_second_check_of_several_groups_is_tried_once_more(tmp_path, files, second_check, second_runs, outcome):
+    answers = iter(second_check)
+    def answer(prompt):
+        result = next(answers) if _is_second(prompt) else ISSUES
+        if isinstance(result, Exception):
+            raise result
+        return result
+    prompts, notes, fk = _review_with(tmp_path, _many(files), answer)
+    assert sum(map(_is_second, prompts)) == second_runs and len(prompts) == second_runs + (3 if files > 10 else 1)
+    told = [text for text, _ in fk.sent if "review failed" in text or "paused" in text]
+    if outcome == "posted":
+        assert len(notes) == len(fk.posts) == 1 and told == []
+    else:
+        assert notes == [] and fk.posts == [] and len(told) == 1 and outcome in told[0]
+
+@responses.activate
+def test_second_check_of_several_groups_keeps_its_ten_findings_on_both_tries(tmp_path):
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), FORGEGUARD_REVIEW_PROVIDER="codex"))
+    _listed(opened=[_mr()]); _serve(5)
+    responses.replace("GET", CHANGES, json={"changes": _many(25)})
+    left = [RuntimeError("timed out")]
+    def answer(prompt, model, final=False):
+        if final and left:
+            raise left.pop()
+        return ISSUES
+    with patch("forgeguard.review.run_codex", side_effect=answer) as model:
+        assert run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)["reviewed"] == 1
+    assert [call.args[2] for call in model.call_args_list] == [False] * 3 + [True] * 2

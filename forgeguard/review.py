@@ -466,19 +466,18 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.drop_cursor(f"failing:noreview:{pid}:{iid}:{sha}")
     state.save(cfg.state_path)  # a run that dies later must not post this again
 
-def _review_group(prompt: str, cfg: Config) -> dict:
-    # Tried once more at once: when one group fails, the next run pays for all of them again.
+def _run_with_retry(prompt: str, cfg: Config, final: bool = False) -> dict:
+    # For a change with several groups: when one check fails, the next run pays for all of them again.
     try:
-        return run_reviewer(prompt, cfg)
+        return run_reviewer(prompt, cfg, final)
     except ReviewLimit:
         raise
     except RuntimeError:
-        return run_reviewer(prompt, cfg)
+        return run_reviewer(prompt, cfg, final)
 
-def _review_all(prompts: list[str], cfg: Config) -> list[dict]:
-    review = _review_group if len(prompts) > 1 else run_reviewer
+def _review_all(run, prompts: list[str], cfg: Config) -> list[dict]:
     with ThreadPoolExecutor(max_workers=4) as pool:
-        runs = [pool.submit(review, prompt, cfg) for prompt in prompts]
+        runs = [pool.submit(run, prompt, cfg) for prompt in prompts]
         wait(runs, return_when=FIRST_EXCEPTION)
         pool.shutdown(cancel_futures=True)  # after a failure the rest would be paid for nothing
     errors = [e for r in runs if not r.cancelled() and (e := r.exception())]
@@ -501,7 +500,8 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             others=("Other files changed in this merge request, reviewed separately: "
                     f"{others}\nTests for this part may be among them.\n\n") if others else "",
             context=context.render(own if others else None), diff=_named_diff(group)))
-    parts = _review_all(prompts, cfg)
+    run = _run_with_retry if len(groups) > 1 else run_reviewer
+    parts = _review_all(run, prompts, cfg)
     _clear_unknown_limit(state, cfg)
     v = parts[0] if len(parts) == 1 else {
         "verdict": "clean" if all(p["verdict"] == "clean" for p in parts) else "issues",
@@ -509,7 +509,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
         "issues": [i for p in parts for i in p.get("issues", [])],
         "tests_opinion": " ".join(p.get("tests_opinion", "") for p in parts)[:600]}
     if v["verdict"] != "clean" and v.get("issues"):
-        v = run_reviewer(SKEPTIC_PROMPT.format(
+        v = run(SKEPTIC_PROMPT.format(
             issues=json.dumps(v["issues"], ensure_ascii=False),
             context=context.render(_flagged(files, v["issues"])),
             diff=_named_diff(files)), cfg, final=True)
