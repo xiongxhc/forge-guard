@@ -393,6 +393,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.set_cursor(f"reviewed:{pid}:{iid}", sha)
     state.drop_cursor(f"verdict:{pid}:{iid}")
     state.drop_cursor(f"skipped:{pid}:{iid}")
+    state.drop_cursor(f"failing:noreview:{pid}:{iid}:{sha}")
     state.save(cfg.state_path)  # a run that dies later must not post this again
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
@@ -643,6 +644,18 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
     projects: dict[int, dict] = {}
     fresh: dict[str, dict] = {}  # by the flag that is set once its author was told
     held = False
+
+    def hold(key: str) -> bool:
+        # A failure may keep the scan in place for a day, counted from its first time: one
+        # that lasts is reported in the end, a hiccup costs nothing however old the merge is.
+        nonlocal held
+        since = state.get_cursor(f"failing:{key}") or max_updated
+        if max_updated_at - _event_time(since) >= timedelta(days=1):
+            return False
+        state.set_cursor(f"failing:{key}", since)
+        held = True
+        return True
+
     for mr in mrs:
         pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
         # A comment or commit mention can update a months-old merged MR.
@@ -656,9 +669,6 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if (state.get_cursor(f"reviewed:{pid}:{iid}") == sha
                 or state.flagged(key) or key in fresh):
             continue
-        # A failure that lasts must not hold the scan for ever: a day behind the newest
-        # merge it is reported instead.
-        recent = max_updated_at - merged_at < timedelta(days=1)
         try:
             project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
             if project["path_with_namespace"] in cfg.exclude:
@@ -680,15 +690,15 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             if finished or not isinstance(e, (GitLabError, NotReady, requests.RequestException)):
                 budget -= 1
             refused = isinstance(e, GitLabError) and e.status in (403, 404)  # to every account
-            if recent and not refused and (finished or _temporary(e)):
+            if not refused and (finished or _temporary(e)) and hold(key):
                 out["failed"] += not isinstance(e, NotReady)
-                held = True
                 continue
             if pid not in projects and not _temporary(e):
                 continue  # the project is gone for this account
             # There will be no review. The reason is on record, so nothing is tried or paid
             # for again until the author has been told.
             state.drop_cursor(f"verdict:{pid}:{iid}")
+            state.drop_cursor(f"failing:{key}")
             state.set_cursor(f"skipped:{pid}:{iid}", json.dumps({
                 "sha": sha, "final": True,
                 "reason": rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)}))

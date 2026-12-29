@@ -1513,13 +1513,14 @@ def test_lasting_failure_does_not_hold_the_scan_for_ever(tmp_path, failing, coun
         for i in range(count):
             responses.get(f"{API}/projects/7/merge_requests/{5 + i}/changes", status=500)
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
-        listed("2026-08-08T11:00:00Z")
-        run_review_tick(GitLab(cfg), st, fk, cfg)
-        assert st.get_cursor("mr_updated_after:merged") == BASELINE and len(fk.posts) == 1
-        listed("2026-08-08T13:00:00Z")               # a day behind the newest merge
+        for newest in ("2026-08-08T13:00:00Z", "2026-08-09T12:00:00Z"):
+            listed(newest)                            # less than a day after the first failure
+            run_review_tick(GitLab(cfg), st, fk, cfg)
+            assert st.get_cursor("mr_updated_after:merged") == BASELINE and len(fk.posts) == 1
+        listed("2026-08-09T13:00:00Z")
         run_review_tick(GitLab(cfg), st, fk, cfg)
     assert _titles(fk)[1:] == [title] and str(fk.posts[1]).count("GitLab 500") == count
-    assert st.get_cursor("mr_updated_after:merged") == "2026-08-08T13:00:00Z"
+    assert st.get_cursor("mr_updated_after:merged") == "2026-08-09T13:00:00Z"
 
 @pytest.mark.parametrize("usermap, rate", [
     ({}, {}),                                        # "no Feishu mapping" hint
@@ -1613,12 +1614,13 @@ def test_merged_change_without_a_diff_yet_holds_the_scan(tmp_path):
 @responses.activate
 def test_merged_change_that_never_gets_a_diff_does_not_hold_the_scan_for_ever(tmp_path):
     cfg, st, fk = _scan(tmp_path)
-    newest = "2026-08-08T13:00:00Z"
-    _listed(merged=[_merged(5), _merged(6, at=newest)]); _serve(6)
-    responses.get(CHANGES, json={"sha": "head1", "changes": [], "prepared_at": None})
+    responses.get(CHANGES, json={"sha": "head1", "changes": [], "prepared_at": None}); _serve(6)
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
-        run_review_tick(GitLab(cfg), st, fk, cfg)
-    assert st.get_cursor("mr_updated_after:merged") == newest
+        for newest, scanned in (("2026-08-08T13:00:00Z", BASELINE), ("2026-08-09T13:00:00Z",) * 2):
+            _listed(merged=[_merged(5), _merged(6, at=newest)])
+            assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 0
+            assert st.get_cursor("mr_updated_after:merged") == scanned
+            responses.remove("GET", f"{API}/merge_requests")
     assert _titles(fk)[1:] == ["⚠️ Merged without review: mr 5"] and "not prepared the diff" in str(fk.posts)
 
 @responses.activate
@@ -1823,3 +1825,31 @@ def test_limit_per_run_holds_when_a_waiting_review_fails_again(tmp_path, monkeyp
         run_review_tick(GitLab(cfg), st, fk, cfg)
     model.assert_not_called()
     assert st.get_cursor("mr_updated_after:merged") == BASELINE
+
+@responses.activate
+def test_review_just_finished_for_an_old_merge_survives_a_hiccup(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(6, at="2026-08-09T12:00:00Z"), _merged(5)])
+    responses.post(NOTES, status=502)                          # once
+    _serve(5); _serve(6)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        first, second = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(2)]
+    assert (first["reviewed"], first["failed"], second["reviewed"]) == (1, 1, 1)
+    assert model.call_count == 2
+    assert _titles(fk) == [f"🔎 Reviewed after merge: mr {i}, no issues" for i in (6, 5)]
+    assert not [k for k in st.d["cursors"] if k.startswith("failing:")]
+
+@responses.activate
+def test_waiting_review_of_an_old_merge_survives_a_failing_run(tmp_path):
+    cfg, st, fk = _waiting_review(tmp_path)
+    st.set_cursor("mr_updated_after:merged", BASELINE)
+    st.set_cursor("reviewed:7:6", "head1")
+    _listed(merged=[_merged(6, at="2026-08-09T12:00:00Z"), _merged(5)]); responses.get(MR, json=_merged())
+    responses.post(NOTES, status=502); responses.post(NOTES, status=502)
+    _serve(5)
+    with patch("forgeguard.review.run_reviewer") as model:
+        assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 1
+        run_review_tick(GitLab(cfg), st, fk, cfg)              # the same outage
+        assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 0
+    model.assert_not_called()
+    assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, 1 issue(s)"]
