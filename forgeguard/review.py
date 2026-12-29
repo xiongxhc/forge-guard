@@ -60,9 +60,9 @@ Re-examine each against the material below as a skeptical senior engineer.
 KEEP an issue only if you can defend its concrete failure scenario; DROP
 anything that is a style preference, speculative, or that you cannot fully
 justify from the diff and provided context alone. Respond with ONLY the same
-JSON schema containing the surviving issues, at most 10, most severe first. If none
-survive and tests are adequate, verdict is "clean". The summary is about the
-whole merge request.
+JSON schema containing the surviving issues, at most 10, most severe first. Merge
+findings that describe the same defect. If none survive and tests are adequate,
+verdict is "clean". The summary is about the whole merge request.
 For CSP findings, judge the effective style-src/style-src-elem/style-src-attr
 policy, including style-src/default-src fallback. DROP 'unsafe-inline' findings
 based only on the token: an effective nonce/hash can make it ignored. KEEP only
@@ -388,6 +388,8 @@ def _render_note(v: dict, project: dict, sha: str, cfg: Config) -> str:
         place = (f"[`{i['file']}:{i['line']}`]({blob}{quote(i['file'])}#L{i['line']})"
                  if i.get("line") else f"`{i['file']}`")
         lines.append(f"- **{i['severity']}** {place} — {i['note']}")
+    if v.get("more"):
+        lines += ["", "Only the ten most severe findings are listed."]
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
@@ -485,6 +487,10 @@ def _review_all(run, prompts: list[str], cfg: Config) -> list[dict]:
         raise next((e for e in errors if isinstance(e, ReviewLimit)), errors[0])
     return [r.result() for r in runs]
 
+def _severity(issue: dict) -> int:
+    # An unknown word comes first, so that it is never the one that is left out.
+    return {"high": 1, "medium": 2, "low": 3}.get(str(issue["severity"]).lower(), 0)
+
 def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -> dict:
     # Many files are read in groups. One second check then looks at all findings together.
     # GitLab leaves the diff of a very large file empty, but its content can be read.
@@ -515,15 +521,15 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
         "summary": " ".join(p["summary"] for p in parts)[:600],
         "issues": [i for p in parts for i in p.get("issues", [])],
         "tests_opinion": " ".join(p.get("tests_opinion", "") for p in parts)[:600]}
-    if v["verdict"] != "clean" and v.get("issues"):
+    found = sorted(v.get("issues", []), key=_severity)
+    if v["verdict"] != "clean" and found:
         v = run(SKEPTIC_PROMPT.format(
-            issues=json.dumps(v["issues"], ensure_ascii=False),
-            context=context.render(_flagged(files, v["issues"])),
+            issues=json.dumps(found, ensure_ascii=False),
+            context=context.render(_flagged(files, found)),
             diff=_named_diff(files)), cfg, final=True)
         _clear_unknown_limit(state, cfg)
-    severity = ["high", "medium", "low"]
-    return {**v, "issues": sorted(v.get("issues", []), key=lambda i: (
-        severity.index(i["severity"]) if i["severity"] in severity else 3))[:10]}
+    issues = sorted(v.get("issues", []), key=_severity)[:10]
+    return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10}
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:

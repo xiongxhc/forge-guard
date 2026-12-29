@@ -2210,17 +2210,45 @@ def test_large_change_is_reviewed_in_groups(tmp_path):
     assert '"src/a02.py"' in second and '"src/a12.py"' in second and "whole merge request" in second
     assert "Both parts." in notes[0] and "a02.py:1" in notes[0] and "a12.py:1" in notes[0]
 
+def _graded(*severities):
+    found = _issues(*[("src/a01.py", "")] * len(severities))
+    for issue, severity in zip(found["issues"], severities):
+        issue["severity"] = severity
+    return found
+
+def _grades(note):
+    return [line.split("**")[1] for line in note.splitlines() if line.startswith("- ")]
+
+CUT = "Only the ten most severe findings are listed."
+
 @responses.activate
 def test_groups_keep_the_ten_most_severe_findings(tmp_path):
+    seen = []
     def answer(prompt):
-        found = _issues(*[("src/a01.py", "")] * (12 if _is_second(prompt) else 4))
-        for issue, severity in zip(found["issues"], ["low", "medium", "high", "low"] * 3):
-            issue["severity"] = severity
-        return found
+        if not _is_second(prompt):
+            return _graded("low", "medium", "high", "low")
+        seen.extend(json.loads(prompt.split("\n")[1]))        # its answer may hold ten, here the first ten it got
+        assert "Merge findings that describe the same defect." in prompt.replace("\n", " ")
+        return _graded(*[issue["severity"] for issue in seen[:10]])
     prompts, notes, _ = _review_with(tmp_path, _many(25), answer)
-    assert len(prompts) == 4 and next(filter(_is_second, prompts)).count('"severity": ') == 12
-    assert [line.split("**")[1] for line in notes[0].splitlines() if line.startswith("- ")] == (
-        ["high"] * 3 + ["medium"] * 3 + ["low"] * 4)
+    assert len(prompts) == 4 and [i["severity"] for i in seen] == ["high"] * 3 + ["medium"] * 3 + ["low"] * 6
+    assert _grades(notes[0]) == ["high"] * 3 + ["medium"] * 3 + ["low"] * 4
+    assert f"\n\n{CUT}\n\n_Tests: " in notes[0]
+
+@pytest.mark.parametrize("groups, kept", [(3, 9), (2, 8), (1, 4)])
+@responses.activate
+def test_note_does_not_speak_of_more_findings_when_there_are_none(tmp_path, groups, kept):
+    def answer(prompt):
+        return _graded(*["high"] * (kept if _is_second(prompt) else 4))
+    _, notes, _ = _review_with(tmp_path, _many(groups * 10), answer)
+    assert len(_grades(notes[0])) == kept and CUT not in notes[0]
+
+@responses.activate
+def test_severity_is_compared_in_lower_case_and_an_unknown_one_comes_first(tmp_path):
+    found = _graded("low", "Medium", "HIGH", "critical")
+    prompts, notes, _ = _review_with(tmp_path, _many(1), found, found)
+    assert _grades(notes[0]) == ["critical", "HIGH", "Medium", "low"]
+    assert prompts[1].index("critical") < prompts[1].index("HIGH") < prompts[1].index("Medium")
 
 @responses.activate
 def test_limit_in_one_group_pauses_the_run(tmp_path):
