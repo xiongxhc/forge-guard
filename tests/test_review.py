@@ -2406,7 +2406,9 @@ def _open_change(tmp_path, count):
     # One open merge request over several runs. Each run gives the prompts it paid for and its result.
     cfg, st, fk = _scan(tmp_path)
     st.save(cfg.state_path)
-    def run(answer, now="2026-08-07T12:00:00Z", merged=False, read=None, **mr):
+    def run(answer, now="2026-08-07T12:00:00Z", merged=False, read=None, others_work=False, **mr):
+        if others_work:
+            st = State.load(cfg.state_path); st.set_cursor("model_worked", now); st.save(cfg.state_path)
         responses.reset(); _serve(5)
         _listed(merged=[_merged(**mr)]) if merged else _listed(opened=[_mr(**mr)])
         responses.replace("GET", CHANGES, json={"sha": read, "changes": _many(count)})
@@ -2500,7 +2502,7 @@ def _minute(m):
 @responses.activate
 def test_pause_between_the_tries_of_one_version_grows(tmp_path):
     run, fk, kept = _open_change(tmp_path, 1)
-    tried = [m for m in range(0, 1000, 5) if run(_fails("+line01"), _minute(m))[0]]
+    tried = [m for m in range(0, 1000, 5) if run(_fails("+line01"), _minute(m), others_work=True)[0]]
     assert tried == [0, 5, 20, 80, 320, 560, 800]            # 5 minutes, 15, 1 hour, then every 4 hours
     assert len([text for text, _ in fk.sent if "review failed" in text]) == 1
     assert "review failed" in fk.sent[0][0] and "next tick" not in fk.sent[0][0]
@@ -2530,7 +2532,7 @@ def test_resting_change_is_not_forgotten_when_others_go_on(tmp_path):
 @responses.activate
 def test_merged_change_does_not_wait_for_the_pause_to_end(tmp_path, answer, title):
     run, fk, kept = _open_change(tmp_path, 1)
-    assert [len(run(_fails("+line01"), _minute(m))[0]) for m in (720, 725, 740, 800)] == [1] * 4
+    assert [len(run(_fails("+line01"), _minute(m), others_work=True)[0]) for m in (720, 725, 740, 800)] == [1] * 4
     assert len(run(answer, _minute(805), merged=True)[0]) == 1       # as soon as today, not in four hours
     assert _titles(fk) == [title] and kept() == []
 
@@ -2573,3 +2575,28 @@ def test_note_names_the_files_that_nobody_could_read(tmp_path, count, line):
     assert found.endswith(line) and f"\n\n{found}\n\n_Tests: " in notes[0]
     assert "a.sql" not in found and "moved" not in found and "a.png" not in found
     assert _titles(fk) == ["✅ Approved: mr 5"]                    # still a clean change
+
+@pytest.mark.parametrize("others_work, tried", [
+    (True, [0, 5, 20, 80, 320]),                       # this change is the problem
+    (False, list(range(0, 400, 5)))])                  # the model is: nothing may wait long after it is back
+@responses.activate
+def test_pause_grows_only_while_other_reviews_work(tmp_path, others_work, tried):
+    cfg, st, fk = _scan(tmp_path)
+    asked = []
+    def tick(minute, answer):
+        responses.reset(); _listed(opened=[_mr(5), _mr(6, sha=f"version{minute}")])
+        _serve(5); _serve(6, diff="+ other")
+        with _at(_minute(minute)), patch("forgeguard.review.run_claude", side_effect=answer):
+            return run_review_tick(GitLab(cfg), st, fk, cfg)
+    def answer(prompt):
+        if "+ hello" in prompt:
+            asked.append(minute)
+        if "+ hello" in prompt or not others_work:
+            raise RuntimeError("timed out")
+        return CLEAN_VERDICT
+    for minute in range(0, 400, 5):
+        tick(minute, answer)
+    assert asked == tried
+    assert len([text for text, _ in fk.sent if "/merge_requests/5" in text]) == 1
+    if not others_work:
+        assert tick(400, lambda prompt: CLEAN_VERDICT)["reviewed"] == 2

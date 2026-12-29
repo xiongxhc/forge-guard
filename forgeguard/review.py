@@ -349,7 +349,8 @@ def run_reviewer(prompt: str, cfg: Config, final: bool = False) -> dict:
         raise RuntimeError(f"incomplete review: {type(e).__name__} {e}") from e
     return v
 
-def _clear_unknown_limit(state: State, cfg: Config) -> None:
+def _model_worked(state: State, cfg: Config) -> None:
+    state.set_cursor("model_worked", datetime.now(timezone.utc).isoformat())
     provider = "Codex" if cfg.review_provider == "codex" else "Claude"
     state.clear_flags(f"limit:{provider}:", ":unknown")
 
@@ -506,19 +507,24 @@ def _review_all(run, prompts: dict[str, str], cfg: Config, answers: dict[str, di
 
 def _trying(state: State, mr: dict) -> dict:
     # What there is of a version whose review is not finished: the answers so far, by their
-    # prompt, how often it failed, and from when on it is tried again.
+    # prompt, the last try, and which of the PAUSES follows it (0: it has not failed yet).
     known = json.loads(state.get_cursor(f"trying:{mr['project_id']}:{mr['iid']}") or "{}")
     return known if known.get("sha") == mr["sha"] else {
-        "sha": mr["sha"], "answers": {}, "failed": 0, "next": datetime.now(timezone.utc).isoformat()}
+        "sha": mr["sha"], "answers": {}, "pause": 0, "tried": datetime.now(timezone.utc).isoformat()}
 
 def _resting(state: State, mr: dict) -> bool:
     trying = _trying(state, mr)
-    return trying["failed"] > 0 and datetime.now(timezone.utc) < _event_time(trying["next"])
+    waited = datetime.now(timezone.utc) - _event_time(trying["tried"])
+    return trying["pause"] > 0 and waited < timedelta(minutes=PAUSES[trying["pause"] - 1])
 
 def _rest(state: State, mr: dict) -> None:
+    # The pause grows only when another review has worked since the last try. Otherwise the model is
+    # the problem, and nothing should wait long once it is back.
     trying = _trying(state, mr)
-    pause = timedelta(minutes=PAUSES[min(trying["failed"], len(PAUSES) - 1)])
-    trying |= {"failed": trying["failed"] + 1, "next": (datetime.now(timezone.utc) + pause).isoformat()}
+    worked = _event_time(state.get_cursor("model_worked"))
+    if trying["pause"] == 0 or worked and worked >= _event_time(trying["tried"]):
+        trying["pause"] = min(trying["pause"] + 1, len(PAUSES))
+    trying["tried"] = datetime.now(timezone.utc).isoformat()
     state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
 
 def _severity(issue: dict) -> int:
@@ -557,7 +563,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
     finally:
         state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
     if missing:
-        _clear_unknown_limit(state, cfg)
+        _model_worked(state, cfg)
     parts = [answers[key] for key in keys]
     v = parts[0] if len(parts) == 1 else {
         "verdict": "clean" if all(p["verdict"] == "clean" for p in parts) else "issues",
@@ -570,7 +576,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             issues=json.dumps(found, ensure_ascii=False),
             context=context.render(_flagged(files, found)),
             diff=_named_diff(files)), cfg, final=True)
-        _clear_unknown_limit(state, cfg)
+        _model_worked(state, cfg)
     issues = sorted(v.get("issues", []), key=_severity)[:10]
     return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10,
             "unread": [path_of(c) for c in files if path_of(c) in context.omitted
@@ -749,7 +755,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
     merged_reviews = MERGED_REVIEWS
     now, resting = datetime.now(timezone.utc), False
     for key in [k for k in state.d["cursors"] if k.startswith("trying:")]:
-        if now - _event_time(json.loads(state.get_cursor(key))["next"]) > timedelta(days=7):
+        if now - _event_time(json.loads(state.get_cursor(key))["tried"]) > timedelta(days=7):
             state.drop_cursor(key)  # closed meanwhile, or out of reach
     try:
         for i, mr in enumerate(mrs):
