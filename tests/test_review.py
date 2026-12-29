@@ -1,4 +1,4 @@
-import json, time, pytest, responses
+import json, time, pytest, requests, responses
 from pathlib import Path
 from urllib.parse import parse_qs
 from unittest.mock import Mock, patch
@@ -7,7 +7,8 @@ from forgeguard.config import load_config
 from forgeguard.gitlab import GitLab
 from forgeguard.state import State
 from forgeguard import review
-from forgeguard.review import ClaudeLimit, run_claude, run_review_tick
+from forgeguard.cli import main
+from forgeguard.review import ClaudeLimit, deliver_waiting, run_claude, run_review_tick
 from tests.test_config import BASE
 from tests.test_cli import FakeFeishu
 
@@ -1213,3 +1214,132 @@ def test_batched_merge_alert_names_the_reason(tmp_path):
     run_review_tick(GitLab(cfg), st, fk, cfg)
     assert [t for t, _, _ in fk.posts] == ["⚠️ Merged without review: 4 MRs"]
     assert all("too large" in str(row) for row in fk.posts[0][1])
+
+MR = f"{API}/projects/7/merge_requests/5"
+
+def _waiting_review(tmp_path, verdict=ISSUES, **env):
+    # A finished review of head1 whose note could not be posted.
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), **env))
+    _listed(opened=[_mr()]); _serve(5)
+    responses.replace("POST", NOTES, status=500)
+    with patch("forgeguard.review.run_claude", return_value=verdict):
+        assert run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)["failed"] == 1
+    responses.reset()
+    return cfg, State.load(cfg.state_path), FakeFeishu()
+
+@responses.activate
+def test_finished_review_is_posted_after_the_merge(tmp_path):
+    cfg, st, fk = _waiting_review(tmp_path)
+    responses.get(MR, json=_merged()); _listed(); _serve(5)
+    with patch("forgeguard.review.run_reviewer") as model:
+        assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 0
+    model.assert_not_called()
+    assert "crashes on empty input" in _bodies("POST", "/notes")[0]["body"]
+    assert len(fk.posts) == 1
+    # Already on disk: a run that fails right afterwards must not post it again.
+    st = State.load(cfg.state_path)
+    assert st.get_cursor("reviewed:7:5") == "head1" and st.get_cursor("verdict:7:5") is None
+
+@pytest.mark.parametrize("answer, env", [
+    ({"json": _mr(state="closed")}, {}),
+    ({"json": _mr(sha="head2")}, {}),
+    ({"status": 404}, {}),                                  # no account can see it any more
+    ({"json": _mr()}, {"FORGEGUARD_EXCLUDE": "g/app"}),
+])
+@responses.activate
+def test_finished_review_nobody_needs_any_more_is_dropped(tmp_path, answer, env):
+    cfg, st, fk = _waiting_review(tmp_path)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=cfg.state_path, **env))
+    responses.get(MR, **answer); _listed(); _serve(5)
+    assert deliver_waiting(st, fk, cfg, [GitLab(cfg), GitLab(cfg, token="tok2")]) == 0
+    assert st.get_cursor("verdict:7:5") is None and st.get_cursor("reviewed:7:5") is None
+    assert _calls("POST", "/notes") == [] and fk.posts == []
+
+@responses.activate
+def test_newer_version_is_reviewed_instead_of_the_finished_review(tmp_path):
+    cfg, st, fk = _waiting_review(tmp_path)
+    responses.get(MR, json=_mr(sha="head2")); _listed(opened=[_mr(sha="head2")]); _serve(5)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 0
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    assert model.call_count == 1 and st.get_cursor("reviewed:7:5") == "head2"
+    assert [b["body"].splitlines()[-1] for b in _bodies("POST", "/notes")] == ["_Reviewed commit head2_"]
+
+@pytest.mark.parametrize("answer", [
+    {"status": 502}, {"status": 401}, {"body": requests.ConnectionError("down")}])
+@responses.activate
+def test_finished_review_stays_saved_while_gitlab_is_unavailable(tmp_path, answer):
+    cfg, st, fk = _waiting_review(tmp_path)
+    responses.get(MR, **answer)
+    before = st.get_cursor("verdict:7:5")
+    assert deliver_waiting(st, fk, cfg, [GitLab(cfg), GitLab(cfg, token="tok2")]) == 1
+    assert st.get_cursor("verdict:7:5") == before and fk.posts == []
+
+@pytest.mark.parametrize("refused", [MR, NOTES])
+@responses.activate
+def test_finished_review_is_posted_by_an_account_that_can(tmp_path, refused):
+    # The first account may not see the project, or see it without being allowed to comment.
+    cfg, st, fk = _waiting_review(tmp_path)
+    first = [matchers.header_matcher({"PRIVATE-TOKEN": "tok"})]
+    responses.add("GET" if refused == MR else "POST", refused, status=403, match=first)
+    responses.get(MR, json=_mr()); _listed(); _serve(5)
+    assert deliver_waiting(st, fk, cfg, [GitLab(cfg), GitLab(cfg, token="tok2")]) == 0
+    assert _note_writes()[-1] == ("POST", "tok2")
+    assert len(fk.posts) == 1 and st.get_cursor("reviewed:7:5") == "head1"
+
+@responses.activate
+def test_failed_chat_message_is_not_a_reason_to_try_another_account(tmp_path):
+    # It would leave a second approval.
+    cfg, st, fk = _waiting_review(tmp_path, verdict=CLEAN_VERDICT)
+    responses.get(MR, json=_mr()); _listed(); _serve(5)
+    fk.notify_post = Mock(side_effect=RuntimeError("feishu is down"))
+    assert deliver_waiting(st, fk, cfg, [GitLab(cfg), GitLab(cfg, token="tok2")]) == 1
+    assert len(_calls("POST", "/approve")) == 1 and st.get_cursor("verdict:7:5")
+
+@responses.activate
+def test_paid_reviews_are_on_disk_before_anything_else_happens(tmp_path):
+    # A killed run must neither pay for a review again nor post it twice.
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    _listed(opened=[_mr(5, "h1"), _mr(6, "h2")]); _serve(5); _serve(6)
+    on_disk = []
+    def look(answer):
+        def record(*args, **kwargs):
+            on_disk.append({k: v for k, v in State.load(cfg.state_path).d["cursors"].items()
+                            if k in ("verdict:7:5", "reviewed:7:5")})
+            return answer
+        return record
+    responses.remove("POST", NOTES)
+    responses.add_callback("POST", NOTES, look((201, {}, "{}")))
+    with patch("forgeguard.review.run_claude", side_effect=look(CLEAN_VERDICT)):
+        run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
+    before_review, before_note, before_next_review = on_disk
+    assert before_review == {}
+    assert list(before_note) == ["verdict:7:5"]
+    assert before_next_review == {"reviewed:7:5": "h1"}
+
+@responses.activate
+def test_incomplete_answer_is_not_kept_as_a_finished_review(tmp_path):
+    # It could never be posted, so the MR would stay without a review for good.
+    _listed(opened=[_mr()]); _serve(5)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    with patch("forgeguard.review.run_claude", side_effect=[{"verdict": "clean"}, CLEAN_VERDICT]):
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+
+def test_waiting_reviews_are_delivered_once_before_the_runs(tmp_path, monkeypatch, capsys):
+    for k, v in dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"),
+                     FORGEGUARD_GITLAB_EXTRA_TOKENS="tok2").items():
+        monkeypatch.setenv(k, v)
+    order = []
+    def deliver(state, feishu, cfg, bots):
+        order.append(f"deliver with {len(bots)} accounts")
+        return 2
+    def tick(*args, **kwargs):
+        order.append("run")
+        return {"reviewed": 0, "skipped_large": 0, "failed": 1, "merged_unreviewed": 0}
+    monkeypatch.setattr("forgeguard.review.deliver_waiting", deliver)
+    monkeypatch.setattr("forgeguard.review.run_review_tick", tick)
+    assert main(["review"]) == 0
+    assert order == ["deliver with 2 accounts", "run", "run"]
+    assert "'failed': 4" in capsys.readouterr().out

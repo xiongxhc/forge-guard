@@ -354,6 +354,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.set_cursor(f"reviewed:{pid}:{iid}", sha)
     state.drop_cursor(f"verdict:{pid}:{iid}")
     state.drop_cursor(f"skipped:{pid}:{iid}")
+    state.save(cfg.state_path)  # a run that dies later must not post this again
     if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
         feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
                       f"add to forge-guard-usermap.json to enable @mentions")
@@ -451,11 +452,41 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
                 issues=json.dumps(v["issues"], ensure_ascii=False),
                 context=context, diff=diff), cfg)
             _clear_unknown_limit(state, cfg)
+        _render_note(v, sha)  # an incomplete answer fails here; once kept, it would fail for ever
         state.set_cursor(verdict_key, json.dumps({"sha": sha, "verdict": v}))
+        state.save(cfg.state_path)
     _publish(gl, state, feishu, cfg, project, mr, sha, v, bots)
     if cfg.review_provider == "claude":
         _warn_near_limit(state, feishu, cfg)
     return "reviewed"
+
+def deliver_waiting(state: State, feishu, cfg: Config, bots: list[GitLab]) -> int:
+    """Post the finished reviews an earlier run could not post, also when the MR was merged
+    meanwhile. Returns how many are still waiting."""
+    keys = [k for k in state.d["cursors"] if k.startswith("verdict:")]
+    for key in keys:
+        _, pid, iid = key.split(":")
+        saved, needless = json.loads(state.get_cursor(key)), True
+        for gl in bots:
+            try:
+                mr = gl.get(f"/projects/{pid}/merge_requests/{iid}")
+                project = gl.get(f"/projects/{pid}")
+                needless = (mr["state"] == "closed" or mr["sha"] != saved["sha"]
+                            or project["path_with_namespace"] in cfg.exclude)
+                if not needless:
+                    _publish(gl, state, feishu, cfg, project, mr, saved["sha"],
+                             saved["verdict"], bots)
+                break
+            except GitLabError as e:
+                # Nothing was posted, so the next account may try. An MR that no account
+                # can see any more needs no review.
+                needless = needless and e.status in (403, 404)
+            except (RuntimeError, KeyError, requests.RequestException):
+                needless = False
+                break
+        if needless:
+            state.drop_cursor(key)
+    return sum(key in state.d["cursors"] for key in keys)
 
 def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                     cursor_key: str = "mr_updated_after",
