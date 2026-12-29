@@ -2113,3 +2113,16 @@ def test_link_survives_special_characters_and_a_later_posting(tmp_path):
     assert deliver_waiting(State.load(cfg.state_path), FakeFeishu(), cfg, [GitLab(cfg)]) == 0
     failed, posted = [b["body"] for b in _bodies("POST", "/notes")]
     assert failed == posted and "/-/blob/head1/app/%28x%29/%5Bid%5D%20a.tsx#L1) — breaks" in posted
+
+@responses.activate
+def test_both_checks_are_told_which_file_a_diff_belongs_to(tmp_path):
+    # GitLab's diffs start with the first hunk and never name their file.
+    found = _issues(("src/app.py", "first = 1"))
+    prompts, _, _ = _review_with(tmp_path, [
+        {"old_path": "src/app.py", "new_path": "src/app.py", "diff": ONE_LINE},
+        {"old_path": "old.py", "new_path": "new.py", "diff": "@@ -1 +1 @@\n-a\n+b\n", "renamed_file": True}],
+        found, found, FORGEGUARD_REVIEW_MODE="diff")
+    assert len(prompts) == 2
+    for prompt in prompts:
+        assert "--- src/app.py\n+++ src/app.py\n@@ -0,0 +1 @@\n+first = 1" in prompt
+        assert "--- old.py\n+++ new.py\n@@ -1 +1 @@" in prompt

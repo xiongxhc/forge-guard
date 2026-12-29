@@ -88,6 +88,11 @@ def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
 def _path(change: dict) -> str:
     return change.get("new_path") or change.get("old_path") or ""
 
+def _named_diff(files: list) -> str:
+    # GitLab's diffs do not say which file they belong to.
+    return "\n".join(f"--- {c.get('old_path') or _path(c)}\n+++ {_path(c)}\n{c.get('diff', '')}"
+                     for c in files)
+
 def _meant(files: list, issue: dict) -> list:
     # The changed files a finding may be about: the reviewer sometimes shortens a path.
     name = str(issue["file"])
@@ -529,12 +534,12 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
         v = run_reviewer(PROMPT.format(
             title=mr["title"], target=mr["target_branch"],
             description=mr.get("description") or "",
-            context=context, diff=diff), cfg)
+            context=context, diff=_named_diff(files)), cfg)
         _clear_unknown_limit(state, cfg)
         if v["verdict"] != "clean" and v.get("issues"):
             v = run_reviewer(SKEPTIC_PROMPT.format(
                 issues=json.dumps(v["issues"], ensure_ascii=False),
-                context=context, diff=diff), cfg, final=True)
+                context=context, diff=_named_diff(files)), cfg, final=True)
             _clear_unknown_limit(state, cfg)
         v = {**v, "issues": [_with_line(i, files) for i in v.get("issues", [])]}
         _render_note(v, project, sha, cfg)  # an incomplete answer fails here; once kept, it would fail for ever
