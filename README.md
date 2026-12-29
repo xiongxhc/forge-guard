@@ -54,7 +54,9 @@ template.
   before the review counts as failed. A failed review is tried again after 5
   minutes, 15 minutes, 1 hour and then every 4 hours, until it works or a new
   version comes. Answers that are already there are kept meanwhile, so only the
-  missing ones are asked for again.
+  missing ones are asked for again. GitLab leaves the diff of a very large file
+  empty; when its content is over the size limit as well, the note names the file
+  as not read.
   Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also

@@ -94,9 +94,9 @@ def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
 def _one_line(path: str) -> str:
     return " ".join(path.splitlines())  # a file name may hold a line break
 
-def _names(paths: list[str]) -> str:
-    more = f" and {len(paths) - 100} more" if len(paths) > 100 else ""
-    return ", ".join(map(_one_line, paths[:100])) + more
+def _names(paths: list[str], most: int = 100) -> str:
+    more = f" and {len(paths) - most} more" if len(paths) > most else ""
+    return ", ".join(map(_one_line, paths[:most])) + more
 
 def _named_diff(files: list) -> str:
     # GitLab's diffs do not say which file they belong to.
@@ -402,6 +402,9 @@ def _render_note(v: dict, project: dict, sha: str, cfg: Config) -> str:
         lines.append(f"- **{i['severity']}** {place} — {i['note']}")
     if v.get("more"):
         lines += ["", "Only the ten most severe findings are listed."]
+    if v.get("unread"):
+        lines += ["", "Not read, because GitLab gives no diff and the content is over the size limit: "
+                  + _names([f"`{path}`" for path in v["unread"]], 10)]
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
@@ -569,7 +572,9 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             diff=_named_diff(files)), cfg, final=True)
         _clear_unknown_limit(state, cfg)
     issues = sorted(v.get("issues", []), key=_severity)[:10]
-    return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10}
+    return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10,
+            "unread": [path_of(c) for c in files if path_of(c) in context.omitted
+                       and not c.get("diff") and not c.get("renamed_file")]}
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:

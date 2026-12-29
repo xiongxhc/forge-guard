@@ -2554,3 +2554,22 @@ def test_what_is_known_of_a_change_that_was_closed_goes_after_a_week(tmp_path):
         with _at(_minute(720 + days * 1440)):
             run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
         assert kept() == left
+
+BIG = "z" * 100_001           # more than a file may have in the prompt
+
+@pytest.mark.parametrize("count, line", [
+    (1, "Not read, because GitLab gives no diff and the content is over the size limit: `src/big00.sql`"),
+    (17, ", ".join(f"`src/big{i:02}.sql`" for i in range(10)) + " and 7 more")])
+@responses.activate
+def test_note_names_the_files_that_nobody_could_read(tmp_path, count, line):
+    changes = [{"new_path": f"src/big{i:02}.sql", "diff": ""} for i in range(count)] + [
+        {"new_path": "src/a.sql", "diff": ONE_LINE},             # its diff was read
+        {"new_path": "src/moved.sql", "diff": "", "renamed_file": True}, {"new_path": "a.png", "diff": ""}]
+    for c in changes[:-1]:
+        responses.get(f"{API}/projects/7/repository/files/{c['new_path'].replace('/', '%2F')}/raw", body=BIG)
+    responses.get(f"{API}/projects/7/repository/files/a.png/raw", body="\x00png")
+    _, notes, fk = _review_with(tmp_path, changes, CLEAN_VERDICT)
+    found, = [text for text in notes[0].splitlines() if text.startswith("Not read")]
+    assert found.endswith(line) and f"\n\n{found}\n\n_Tests: " in notes[0]
+    assert "a.sql" not in found and "moved" not in found and "a.png" not in found
+    assert _titles(fk) == ["✅ Approved: mr 5"]                    # still a clean change
