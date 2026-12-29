@@ -37,12 +37,19 @@ template.
   rules (`.forgeguard.md`, falling back to `CLAUDE.md`, fetched from the
   repo at that SHA), so the reviewer sees whole files and per-project
   conventions, not just hunks — posts a single upserted review note (edited
-  in place on re-review, never spammed) that names the commit it belongs to,
+  in place on re-review, never spammed) that names the commit it belongs to
+  and links each finding to its line (or names the file, when the line is not clear),
   approves clean MRs at exactly that commit (a visible signal
   even though CE can't require it) and takes that back when a later version has
   issues or is too large to review, and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
-  positives before anything is posted. Fail-closed visibility: a failed
+  positives before anything is posted: it gets the whole diff again, but full
+  contents only of the files with a finding. An MR with more than ten changed
+  files is reviewed in groups of up to ten related files (a controller, its
+  service, its mapper and their tests stay together), four groups at a time. The
+  second pass then judges all findings together, and the note keeps the ten
+  most severe. This takes one reviewer call per group instead of one per MR.
+  Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also
   when the MR was merged meanwhile), and
