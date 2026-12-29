@@ -327,6 +327,11 @@ def _skip_reason(state: State, cfg: Config, mr: dict) -> str | None:
         return s["reason"]
     return None
 
+def _finished(state: State, pid: int, iid: int, sha: str) -> dict | None:
+    # The verdict on this version when its review is done and only waits to be posted.
+    saved = json.loads(state.get_cursor(f"verdict:{pid}:{iid}") or "{}")
+    return saved["verdict"] if saved.get("sha") == sha else None
+
 def _done(state: State, cfg: Config, mr: dict) -> bool:
     return (state.get_cursor(f"reviewed:{mr['project_id']}:{mr['iid']}") == mr["sha"]
             or _skip_reason(state, cfg, mr) is not None)
@@ -443,11 +448,8 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
         return "skipped_large"
     # A finished review is kept until its note and chat message are out, so a
     # failed post is retried without paying for the same review again.
-    verdict_key = f"verdict:{pid}:{iid}"
-    saved = json.loads(state.get_cursor(verdict_key) or "{}")
-    if saved.get("sha") == sha:
-        v = saved["verdict"]
-    else:
+    v = _finished(state, pid, iid, sha)
+    if v is None:
         # The diff spends the same budget: a big (labelled) diff
         # leaves less room for file content, so the total prompt
         # stays bounded instead of stacking both caps.
@@ -466,12 +468,24 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
                 context=context, diff=diff), cfg)
             _clear_unknown_limit(state, cfg)
         _render_note(v, sha)  # an incomplete answer fails here; once kept, it would fail for ever
-        state.set_cursor(verdict_key, json.dumps({"sha": sha, "verdict": v}))
+        state.set_cursor(f"verdict:{pid}:{iid}", json.dumps({"sha": sha, "verdict": v}))
         state.save(cfg.state_path)
     if cfg.review_provider == "claude":
         _warn_near_limit(state, feishu, cfg)
     _publish(gl, state, feishu, cfg, project, mr, sha, v, bots)
     return "reviewed"
+
+def _review_merged(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
+                   bots: list[GitLab]) -> str:
+    # The account that listed the MR may not be allowed to read it or to comment on it.
+    for bot in [gl] + [b for b in bots if b is not gl]:
+        try:
+            return _review_mr(bot, state, feishu, cfg, project, mr, bots)
+        except GitLabError as e:
+            if e.status not in (403, 404):
+                raise
+            refused = e
+    raise refused
 
 def deliver_waiting(state: State, feishu, cfg: Config, bots: list[GitLab]) -> int:
     """Post the finished reviews an earlier run could not post, also when the MR was merged
@@ -485,9 +499,7 @@ def deliver_waiting(state: State, feishu, cfg: Config, bots: list[GitLab]) -> in
                 mr = gl.get(f"/projects/{pid}/merge_requests/{iid}")
                 project = gl.get(f"/projects/{pid}")
                 needless = (mr["state"] == "closed" or mr["sha"] != saved["sha"]
-                            or project["path_with_namespace"] in cfg.exclude
-                            # the author was already told that there is no review
-                            or state.flagged(f"noreview:{pid}:{iid}:{saved['sha']}"))
+                            or project["path_with_namespace"] in cfg.exclude)
                 if not needless:
                     _publish(gl, state, feishu, cfg, project, mr, saved["sha"],
                              saved["verdict"], bots)
@@ -618,40 +630,45 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if _preparing(mr) and recent:
             held = True  # the cursor would pass its merge date before it is ready
             continue
-        verdict_key, reason = f"verdict:{pid}:{iid}", ""
-        waiting = state.get_cursor(verdict_key)
+        paid = _finished(state, pid, iid, sha) is not None  # posting it needs no model run
         try:
             project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
             if project["path_with_namespace"] in cfg.exclude:
                 continue
             if _skip_reason(state, cfg, mr) is None:
-                if not budget:
+                if not budget and not paid:
                     held = True
                     continue
-                if _review_mr(gl, state, feishu, cfg, project, mr, bots) == "reviewed":
+                if _review_merged(gl, state, feishu, cfg, project, mr, bots) == "reviewed":
                     out["reviewed"] += 1
-                    budget -= 1
+                    budget -= not paid
                     continue
         except ReviewLimit:
             out["failed"] += 1
             budget, held = 0, True
             continue
         except (RuntimeError, KeyError, requests.RequestException) as e:
-            # Finished in this run and only not posted: deliver_waiting tries every account.
-            finished = state.get_cursor(verdict_key) != waiting
-            if finished or not isinstance(e, (GitLabError, requests.RequestException)):
+            finished = _finished(state, pid, iid, sha) is not None
+            if not paid and (finished or not isinstance(e, (GitLabError, requests.RequestException))):
                 budget -= 1
-            if finished or (_temporary(e) and recent):
+            refused = isinstance(e, GitLabError) and e.status in (403, 404)  # to every account
+            if recent and not refused and (finished or _temporary(e)):
                 out["failed"] += 1
                 held = True
                 continue
             if pid not in projects and not _temporary(e):
                 continue  # the project is gone for this account
-            reason = rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)
-        if skipped := _skip_reason(state, cfg, mr):
-            if skipped == "no changes":
-                continue
-            reason = f"the diff is {skipped}"
+            # There will be no review. The reason is on record, so nothing is tried or paid
+            # for again until the author has been told.
+            state.drop_cursor(f"verdict:{pid}:{iid}")
+            state.set_cursor(f"skipped:{pid}:{iid}", json.dumps({
+                "sha": sha, "final": True,
+                "reason": rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)}))
+        reason = _skip_reason(state, cfg, mr)
+        if reason == "no changes":
+            continue
+        if reason in ("truncated", "too large"):
+            reason = f"the diff is {reason}"
         out["merged_unreviewed"] += 1
         # Flags are set only after the Feishu post succeeds, so a failed
         # post leaves the alert eligible for retry on the next tick.

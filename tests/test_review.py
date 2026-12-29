@@ -1447,19 +1447,39 @@ def test_oversized_merged_change_gets_one_message_and_no_note(tmp_path):
     assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "too large" in str(fk.posts)
     assert _calls("POST", "/notes") == []
 
+def _refused(method, url, *tokens):
+    for token in tokens:
+        responses.add(method, url, status=403, match=[matchers.header_matcher({"PRIVATE-TOKEN": token})])
+
+@pytest.mark.parametrize("method, url", [("GET", CHANGES), ("POST", NOTES)])
+@responses.activate
+def test_after_a_merge_every_account_tries_before_anything_is_reported(tmp_path, method, url):
+    cfg, st, fk = _scan(tmp_path)
+    _refused(method, url, "tok", "tok2")
+    _listed(merged=[_merged()]); _serve(5)
+    bots = [GitLab(cfg), GitLab(cfg, token="tok2"), GitLab(cfg, token="tok3")]
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        out = run_review_tick(bots[0], st, fk, cfg, bots=bots)
+        for i, bot in enumerate(bots):
+            run_review_tick(bot, st, fk, cfg, cursor_key=f"account{i}", bots=bots)
+    assert out == {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+    assert model.call_count == 1 and _note_writes()[-1] == ("POST", "tok3")
+    assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
+
 @responses.activate
 def test_finished_review_of_a_merged_change_is_never_reported_as_missing(tmp_path):
-    # The first account may not comment; the next run lets every account try.
+    # The chat is down for two runs. The review is done, it only has to be announced.
     cfg, st, fk = _scan(tmp_path)
-    _listed(merged=[_merged()]); responses.get(MR, json=_merged())
-    responses.post(NOTES, status=403, match=[matchers.header_matcher({"PRIVATE-TOKEN": "tok"})])
-    _serve(5)
-    first, second = GitLab(cfg), GitLab(cfg, token="tok2")
+    _listed(merged=[_merged()]); responses.get(MR, json=_merged()); _serve(5)
+    works, fk.notify_post = fk.notify_post, Mock(side_effect=RuntimeError("feishu is down"))
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
-        out = run_review_tick(first, st, fk, cfg, bots=[first, second])
-        assert (out["failed"], out["merged_unreviewed"], fk.posts) == (1, 0, [])
-        assert deliver_waiting(st, fk, cfg, [first, second]) == 0
-        run_review_tick(first, st, fk, cfg, bots=[first, second])
+        for waiting in (0, 1):
+            assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == waiting
+            out = run_review_tick(GitLab(cfg), st, fk, cfg)
+            assert (out["failed"], out["merged_unreviewed"]) == (1, 0)
+        fk.notify_post = works
+        assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 0
+        run_review_tick(GitLab(cfg), st, fk, cfg)
     assert model.call_count == 1 and _calls("POST", "/approve") == []
     assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
     assert st.get_cursor("mr_updated_after:merged") == MERGE
@@ -1474,7 +1494,7 @@ def test_merged_review_that_nobody_may_post_ends_with_one_message(tmp_path):
         for _ in range(3):
             waiting.append(deliver_waiting(st, fk, cfg, [GitLab(cfg)]))
             run_review_tick(GitLab(cfg), st, fk, cfg)
-    assert waiting == [0, 1, 0] and model.call_count == 1
+    assert waiting == [0, 0, 0] and model.call_count == 1
     assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "GitLab 403" in str(fk.posts)
     assert st.get_cursor("mr_updated_after:merged") == MERGE
 

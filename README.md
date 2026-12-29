@@ -61,7 +61,7 @@ template.
   truncated, can no longer be read, or the review failed — the author gets
   one merged-without-review message with the reason. The state file keeps
   apart, per MR version, what was reviewed, what is reviewed but still
-  waiting to be posted, and what was skipped on purpose and why; no entry
+  waiting to be posted, and what gets no review and why; no entry
   means nothing was done yet. The model subprocess runs with a
   credential-scrubbed environment (no `FORGEGUARD_*` or secret-shaped
   variables). Codex also runs without shell, multi-agent, web-search, or local
