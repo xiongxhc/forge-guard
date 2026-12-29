@@ -1895,3 +1895,14 @@ def test_skipped_version_takes_back_an_earlier_approval(tmp_path, listed, iid):
     out = run_review_tick(bots[0], State.load(cfg.state_path), FakeFeishu(), cfg, bots=bots)
     assert (out["skipped_large"], out["failed"]) == (1, 0)
     assert [r.headers["PRIVATE-TOKEN"] for r in _calls("POST", "/unapprove")] == ["tok", "tok2"]
+
+@responses.activate
+def test_account_that_may_not_read_can_still_post_the_review_of_another(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _refused("GET", CHANGES, 403, "tok"); _refused("POST", NOTES, 403, "tok2")
+    _listed(merged=[_merged()]); _serve(5)
+    bots = [GitLab(cfg), GitLab(cfg, token="tok2")]
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        out = run_review_tick(bots[0], st, fk, cfg, bots=bots)
+    assert (out["reviewed"], model.call_count) == (1, 1) and _note_writes()[-1] == ("POST", "tok")
+    assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]

@@ -515,8 +515,9 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
 
 def _review_merged(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                    bots: list[GitLab]) -> str:
-    # The account that listed the MR may not be allowed to read it or to comment on it.
-    for bot in [gl] + [b for b in bots if b is not gl]:
+    # The account that listed the MR may not be allowed to read it or to comment on it. Each
+    # is asked twice: one that may not read it can still post the review another one made.
+    for bot in 2 * [gl, *(b for b in bots if b is not gl)]:
         try:
             return _review_mr(bot, state, feishu, cfg, project, mr, bots)
         except GitLabError as e:
