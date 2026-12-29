@@ -1906,3 +1906,14 @@ def test_account_that_may_not_read_can_still_post_the_review_of_another(tmp_path
         out = run_review_tick(bots[0], st, fk, cfg, bots=bots)
     assert (out["reviewed"], model.call_count) == (1, 1) and _note_writes()[-1] == ("POST", "tok")
     assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
+
+@responses.activate
+def test_change_without_files_leaves_no_clock_behind(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    responses.get(CHANGES, status=502)                         # once
+    responses.get(CHANGES, json={"sha": "head1", "changes": [], "prepared_at": MERGE})
+    _listed(merged=[_merged()])
+    failed = [run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] for _ in range(2)]
+    assert failed == [1, 0] and fk.posts == []
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+    assert not [k for k in st.d["cursors"] if k.startswith("failing:")]

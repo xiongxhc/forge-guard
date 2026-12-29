@@ -712,6 +712,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
                 "reason": rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)}))
         reason = _skip_reason(state, cfg, mr)
         if reason == "no changes":
+            state.drop_cursor(f"failing:{key}")
             continue
         if reason in ("truncated", "too large"):
             reason = f"the diff is {reason}"
