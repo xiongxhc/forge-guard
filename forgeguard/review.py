@@ -711,10 +711,11 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         fresh[key] = {**mr, "_reason": reason,
                       "_merge_time": merged_at.strftime("%d %b %Y, %H:%M UTC").lstrip("0")}
 
-    def tell(keys, title: str, lines: list, user: str | None = None) -> Exception | None:
+    def tell(keys, title: str, lines: list, user: str | None = None,
+             suffix: str = "") -> Exception | None:
         # Flagged only once the chat has taken it. A failed message must not end the run.
         try:
-            feishu.notify_post(title, lines, at_gitlab_user=user, once=" ".join(keys))
+            feishu.notify_post(title, lines, at_gitlab_user=user, once=" ".join(keys) + suffix)
         except (RuntimeError, requests.RequestException) as e:
             return e
         for key in keys:
@@ -751,9 +752,11 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
                    f"Merged {mr['_merge_time']} into {mr['target_branch']}. "
                    f"No recorded ForgeGuard review for head {mr['sha'][:8]}"
                    + (f": {mr['_reason']}." if mr["_reason"] else ".")}]]
-        # The chat refuses some titles for good, so the second try does without.
-        if all(tell([key], f"⚠️ Merged without review: {title}", lines, mr["author"]["username"])
-               for title in (mr["title"], f"!{mr['iid']}")):
+        user = mr["author"]["username"]
+        error = tell([key], f"⚠️ Merged without review: {mr['title']}", lines, user)
+        if isinstance(error, RuntimeError):  # some titles are refused for good
+            error = tell([key], f"⚠️ Merged without review: !{mr['iid']}", lines, user, ":short")
+        if error:
             out["failed"] += 1
             held = True
     if not held:

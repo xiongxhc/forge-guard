@@ -1853,3 +1853,15 @@ def test_waiting_review_of_an_old_merge_survives_a_failing_run(tmp_path):
         assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 0
     model.assert_not_called()
     assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, 1 issue(s)"]
+
+@responses.activate
+def test_short_alert_is_its_own_message_and_follows_only_a_refusal(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged()]); _serve(5, diff="x" * 400_000)
+    fk.notify_post = Mock(side_effect=[requests.ReadTimeout("no answer"), RuntimeError("refused"), None])
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert fk.notify_post.call_count == 1                    # it may have arrived
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    key, long = "noreview:7:5:head1", "⚠️ Merged without review: mr 5"
+    assert [(c.args[0], c.kwargs["once"]) for c in fk.notify_post.call_args_list] == [
+        (long, key), (long, key), ("⚠️ Merged without review: !5", f"{key}:short")]
