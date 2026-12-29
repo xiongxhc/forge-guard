@@ -1,4 +1,4 @@
-import json, time, pytest, requests, responses
+import json, re, time, pytest, requests, responses
 from pathlib import Path
 from urllib.parse import parse_qs
 from unittest.mock import Mock, patch
@@ -1968,3 +1968,43 @@ def test_alert_that_was_given_up_is_not_tried_again(tmp_path):
         assert _run_with(cfg, st, fk, _merged(7, at=NEXT_DAY), _merged(5)) == BASELINE
         tries.append(fk.notify_post.call_count)
     assert tries == [4, 4]
+
+def _with_commands(before):
+    # GitLab runs a line of a note that starts with "/" as a command of the account that posts.
+    line = f"{before}/close"
+    return {"verdict": "issues", "summary": f"/label ~done{line}", "tests_opinion": f"none{line}",
+            "issues": [{"severity": "high", "file": "a.py", "note": f"breaks{line}"}]}
+
+def _assert_harmless(body):
+    assert not [l for l in re.split(r"[\r\n]", body) if l.strip().startswith("/")]
+    assert body.count("\\/close") == 3 and body.count("\\/label ~done") == 1     # shown as before
+
+@pytest.mark.parametrize("before", ["\n", "\n  ", "\n\r", "\r", "\r\n \t", "\n\n"])
+@pytest.mark.parametrize("notes, method", [
+    ([], "POST"), ([{"id": 42, "body": f"{review.MARKER}\nold", "author": {"id": 1}}], "PUT")])
+@responses.activate
+def test_no_line_of_a_note_is_a_command_for_gitlab(tmp_path, before, notes, method):
+    responses.get(NOTES, json=notes, headers={"X-Next-Page": ""})
+    responses.get(f"{API}/user", json={"id": 1}); responses.put(f"{NOTES}/42", json={"id": 42})
+    _listed(opened=[_mr()]); _serve(5)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    with patch("forgeguard.review.run_claude", return_value=_with_commands(before)):
+        assert run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)["reviewed"] == 1
+    _assert_harmless(_bodies(method, "/notes")[0]["body"])
+
+@responses.activate
+def test_finished_review_posted_later_has_no_command_either(tmp_path):
+    cfg, st, fk = _waiting_review(tmp_path, verdict=_with_commands("\n"))
+    responses.get(MR, json=_merged()); _listed(); _serve(5)
+    assert deliver_waiting(st, fk, cfg, [GitLab(cfg)]) == 0
+    _assert_harmless(_bodies("POST", "/notes")[0]["body"])
+
+@responses.activate
+def test_slash_inside_a_line_stays_as_it_is(tmp_path):
+    text = "Use src/app.py and/or /etc/hosts\n- /close is no command here\nhttps://gitlab.example.com/g/app"
+    _listed(opened=[_mr()]); _serve(5)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    with patch("forgeguard.review.run_claude", return_value=dict(CLEAN_VERDICT, summary=text)):
+        run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
+    body = _bodies("POST", "/notes")[0]["body"]
+    assert text in body and "\\" not in body
