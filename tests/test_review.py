@@ -1917,3 +1917,54 @@ def test_change_without_files_leaves_no_clock_behind(tmp_path):
     assert failed == [1, 0] and fk.posts == []
     assert st.get_cursor("mr_updated_after:merged") == MERGE
     assert not [k for k in st.d["cursors"] if k.startswith("failing:")]
+
+@responses.activate
+def test_cut_off_answer_without_any_file_is_announced(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    responses.get(CHANGES, json={"sha": "head1", "changes": [], "changes_count": "1000+"})
+    _listed(opened=[_mr()]); _serve(5)
+    assert run_review_tick(GitLab(cfg), st, fk, cfg)["skipped_large"] == 1
+    assert _on_record(st, 5) == ("head1", "truncated") and "Review skipped" in _titles(fk)[0]
+
+@responses.activate
+def test_changes_that_are_not_ready_use_up_no_review(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(merged=[_merged(i) for i in range(1, 8)]); _serve(7)
+    for i in range(1, 7):
+        responses.get(f"{API}/projects/7/merge_requests/{i}/changes", json={"sha": "head1", "changes": []})
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    assert st.get_cursor("reviewed:7:7") == "head1"
+
+def _run_with(cfg, st, fk, *merged):
+    _listed(merged=merged)
+    run_review_tick(GitLab(cfg), st, fk, cfg)
+    responses.remove("GET", f"{API}/merge_requests")
+    return st.get_cursor("mr_updated_after:merged")
+
+NEXT_DAY = "2026-08-08T12:00:00Z"
+
+@responses.activate
+def test_alert_after_a_lasting_failure_gets_a_day_of_its_own(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    st.set_cursor("reviewed:7:6", "head1")
+    responses.get(CHANGES, status=500)
+    works, fk.notify_post = fk.notify_post, Mock(side_effect=RuntimeError("feishu is down"))
+    assert _run_with(cfg, st, fk, _merged(5)) == BASELINE
+    assert _run_with(cfg, st, fk, _merged(6, at=NEXT_DAY), _merged(5)) == BASELINE    # reported now
+    fk.notify_post = works
+    assert _run_with(cfg, st, fk, _merged(6, at=NEXT_DAY), _merged(5)) == NEXT_DAY
+    assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "GitLab 500" in str(fk.posts)
+
+@responses.activate
+def test_alert_that_was_given_up_is_not_tried_again(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    fk.notify_post = Mock(side_effect=RuntimeError("refused"))
+    _serve(5, diff="x" * 400_000)
+    responses.get(f"{API}/projects/7/merge_requests/7/changes", status=500)     # holds the scan
+    _run_with(cfg, st, fk, _merged(5))
+    tries = []
+    for _ in range(2):
+        assert _run_with(cfg, st, fk, _merged(7, at=NEXT_DAY), _merged(5)) == BASELINE
+        tries.append(fk.notify_post.call_count)
+    assert tries == [4, 4]
