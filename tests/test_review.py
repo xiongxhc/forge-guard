@@ -2399,3 +2399,95 @@ def test_file_names_stay_on_one_line_and_long_lists_are_cut(tmp_path):
             count = prompt.count("\n+++ ")
             assert separately.count(", ") == 99 and separately.endswith(f" and {230 - count - 100} more")
             assert " and 3 more\n" in prompt.partition("without a diff to read: ")[2]
+
+def _open_change(tmp_path, count):
+    # One open merge request over several runs. Each run gives the prompts it paid for and its result.
+    cfg, st, fk = _scan(tmp_path)
+    st.save(cfg.state_path)
+    def run(answer, now="2026-08-07T12:00:00Z", merged=False, read=None, **mr):
+        responses.reset(); _serve(5)
+        _listed(merged=[_merged(**mr)]) if merged else _listed(opened=[_mr(**mr)])
+        responses.replace("GET", CHANGES, json={"sha": read, "changes": _many(count)})
+        with _at(now), patch("forgeguard.review.run_claude", side_effect=answer) as model:
+            out = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+        return [c.args[0] for c in model.call_args_list], out
+    return run, fk, lambda: [k for k in State.load(cfg.state_path).d["cursors"] if k.startswith("trying:")]
+
+def _fails(*parts):
+    def answer(prompt):
+        if any(part in prompt for part in parts):
+            raise RuntimeError("timed out")
+        return ISSUES
+    return answer
+
+SECOND, SOON = "You previously reviewed", "2026-08-07T12:10:00Z"
+
+@pytest.mark.parametrize("failing, first_run, next_run", [
+    ("+line11", 3 + 1, 1 + 1),              # one group, tried twice: then that group and the second check
+    (SECOND, 3 + 2, 1)])                    # only the second check
+@responses.activate
+def test_next_run_asks_only_for_what_is_missing(tmp_path, failing, first_run, next_run):
+    run, fk, kept = _open_change(tmp_path, 25)
+    asked, out = run(_fails(failing if failing == SECOND else "\n+line11 = 1\n"))
+    assert (len(asked), out["failed"]) == (first_run, 1) and kept() == ["trying:7:5"]
+    asked, out = run(lambda prompt: ISSUES, SOON)
+    assert (len(asked), out["reviewed"]) == (next_run, 1) and failing in asked[0]
+    assert len(fk.posts) == 1 and kept() == []
+
+@responses.activate
+def test_small_change_keeps_its_first_check_too(tmp_path):
+    run, fk, _ = _open_change(tmp_path, 2)
+    assert len(run(_fails(SECOND))[0]) == 2
+    asked, out = run(lambda prompt: ISSUES, SOON)
+    assert [_is_second(p) for p in asked] == [True] and out["reviewed"] == 1
+
+@pytest.mark.parametrize("changed", [{"description": "new text"}, {"sha": "head2"}])
+@responses.activate
+def test_kept_answers_count_only_for_the_same_question(tmp_path, changed):
+    run, _, kept = _open_change(tmp_path, 25)
+    run(_fails(SECOND))
+    asked, out = run(lambda prompt: ISSUES, SOON, **changed)
+    assert len(asked) == 4 and out["reviewed"] == 1 and kept() == []
+
+@responses.activate
+def test_incomplete_answer_of_a_group_is_asked_again_and_never_kept(tmp_path):
+    run, _, _ = _open_change(tmp_path, 25)
+    broken = {"verdict": "issues", "issues": [{"file": "a.py"}], "tests_opinion": "none"}
+    asked, out = run(lambda prompt: broken if "+line11" in prompt else ISSUES)
+    assert (len(asked), out["failed"]) == (4, 1)
+    asked, out = run(lambda prompt: ISSUES, SOON)
+    assert (len(asked), out["reviewed"]) == (2, 1)
+
+@responses.activate
+def test_limit_on_the_second_check_is_announced_once_while_it_lasts(tmp_path):
+    run, fk, kept = _open_change(tmp_path, 25)
+    def limited(prompt):
+        if _is_second(prompt):
+            raise ClaudeLimit(None)
+        return ISSUES
+    assert [len(run(limited, f"2026-08-07T12:{m}:00Z")[0]) for m in ("00", "05", "10")] == [4, 1, 1]
+    assert len([text for text, _ in fk.sent if "paused" in text]) == 1 and kept() == ["trying:7:5"]
+
+@pytest.mark.parametrize("answer, asked, title", [
+    (lambda prompt: ISSUES, 1, "🔎 Reviewed after merge: mr 5, 1 issue(s)"),
+    (_fails(SECOND), 2, "⚠️ Merged without review: mr 5")])
+@responses.activate
+def test_change_merged_before_its_review_worked_goes_on_from_there(tmp_path, answer, asked, title):
+    run, fk, kept = _open_change(tmp_path, 25)
+    run(_fails(SECOND))
+    assert len(run(answer, SOON, merged=True)[0]) == asked
+    assert _titles(fk) == [title] and kept() == []
+
+@responses.activate
+def test_answers_belong_to_the_version_that_was_read(tmp_path):
+    run, _, _ = _open_change(tmp_path, 25)
+    run(_fails(SECOND), read="head2")                   # pushed after the listing, which still says head1
+    assert len(run(lambda prompt: ISSUES, SOON, sha="head2")[0]) == 1
+
+@responses.activate
+def test_answers_are_on_disk_before_anything_else_happens(tmp_path):
+    run, fk, kept = _open_change(tmp_path, 25)
+    on_disk = []
+    fk.notify = lambda text, **kwargs: on_disk.append(kept())
+    run(_fails(SECOND))
+    assert on_disk == [["trying:7:5"]]

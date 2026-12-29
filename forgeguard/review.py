@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json, os, re, shutil, subprocess, sys, tempfile, threading
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading
 from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
@@ -340,9 +340,13 @@ def run_codex(prompt: str, model: str, final: bool = False) -> dict:
         return verdict
 
 def run_reviewer(prompt: str, cfg: Config, final: bool = False) -> dict:
-    if cfg.review_provider == "codex":
-        return run_codex(prompt, cfg.review_model, final)
-    return run_claude(prompt)
+    v = (run_codex(prompt, cfg.review_model, final) if cfg.review_provider == "codex"
+         else run_claude(prompt))
+    try:  # Claude answers without a schema. An incomplete answer that is kept would fail for ever.
+        v["verdict"], v["summary"], [(i["severity"], i["file"], i["note"]) for i in v.get("issues", [])]
+    except (KeyError, TypeError) as e:
+        raise RuntimeError(f"incomplete review: {type(e).__name__} {e}") from e
+    return v
 
 def _clear_unknown_limit(state: State, cfg: Config) -> None:
     provider = "Codex" if cfg.review_provider == "codex" else "Claude"
@@ -476,7 +480,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.save(cfg.state_path)  # a run that dies later must not post this again
 
 def _run_with_retry(prompt: str, cfg: Config, final: bool = False) -> dict:
-    # For a change with several groups: when one check fails, the next run pays for all of them again.
+    # For a change with several groups: among many calls one hiccup is likely.
     try:
         return run_reviewer(prompt, cfg, final)
     except ReviewLimit:
@@ -484,15 +488,22 @@ def _run_with_retry(prompt: str, cfg: Config, final: bool = False) -> dict:
     except RuntimeError:
         return run_reviewer(prompt, cfg, final)
 
-def _review_all(run, prompts: list[str], cfg: Config) -> list[dict]:
+def _review_all(run, prompts: dict[str, str], cfg: Config, answers: dict[str, dict]) -> None:
+    # Adds the answers. After a failure the next run asks for the rest.
     with ThreadPoolExecutor(max_workers=4) as pool:
-        runs = [pool.submit(run, prompt, cfg) for prompt in prompts]
-        wait(runs, return_when=FIRST_EXCEPTION)
-        pool.shutdown(cancel_futures=True)  # after a failure the rest would be paid for nothing
-    errors = [e for r in runs if not r.cancelled() and (e := r.exception())]
+        runs = {key: pool.submit(run, prompt, cfg) for key, prompt in prompts.items()}
+        wait(runs.values(), return_when=FIRST_EXCEPTION)
+        pool.shutdown(cancel_futures=True)
+    done = {key: r for key, r in runs.items() if not r.cancelled()}
+    answers.update({key: r.result() for key, r in done.items() if not r.exception()})
+    errors = [e for r in done.values() if (e := r.exception())]
     if errors:
         raise next((e for e in errors if isinstance(e, ReviewLimit)), errors[0])
-    return [r.result() for r in runs]
+
+def _trying(state: State, mr: dict) -> dict:
+    # What there is of a version whose review is not finished: the answers so far, by their prompt.
+    known = json.loads(state.get_cursor(f"trying:{mr['project_id']}:{mr['iid']}") or "{}")
+    return known if known.get("sha") == mr["sha"] else {"sha": mr["sha"], "answers": {}}
 
 def _severity(issue: dict) -> int:
     # An unknown word comes first, so that it is never the one that is left out.
@@ -521,8 +532,17 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
                     + "\n") if others else "",
             context=context.render(own if others else None), diff=_named_diff(group)))
     run = _run_with_retry if len(groups) > 1 else run_reviewer
-    parts = _review_all(run, prompts, cfg)
-    _clear_unknown_limit(state, cfg)
+    trying = _trying(state, mr)
+    answers = trying["answers"]
+    keys = [hashlib.sha1(p.encode(errors="replace")).hexdigest() for p in prompts]
+    missing = {key: p for key, p in zip(keys, prompts) if key not in answers}
+    try:
+        _review_all(run, missing, cfg, answers)
+    finally:
+        state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
+    if missing:
+        _clear_unknown_limit(state, cfg)
+    parts = [answers[key] for key in keys]
     v = parts[0] if len(parts) == 1 else {
         "verdict": "clean" if all(p["verdict"] == "clean" for p in parts) else "issues",
         "summary": " ".join(p["summary"] for p in parts)[:600],
@@ -633,10 +653,13 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
             gl, pid, sha, files, max(0, cfg.context_cap_bytes - size),
             brief=load_brief(cfg, project["path_with_namespace"]))
             if cfg.review_mode == "files" else Context())
-        v = _judge(state, cfg, mr, files, context)
+        try:
+            v = _judge(state, cfg, {**mr, "sha": sha}, files, context)
+        finally:
+            state.save(cfg.state_path)  # the answers so far are paid for
         v["issues"] = [_with_line(i, files) for i in v["issues"]]
-        _render_note(v, project, sha, cfg)  # an incomplete answer fails here; once kept, it would fail for ever
         state.set_cursor(f"verdict:{pid}:{iid}", json.dumps({"sha": sha, "verdict": v}))
+        state.drop_cursor(f"trying:{pid}:{iid}")
         state.save(cfg.state_path)
     if cfg.review_provider == "claude":
         _warn_near_limit(state, feishu, cfg)
@@ -837,6 +860,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             # There will be no review. The reason is on record, so nothing is tried or paid
             # for again until the author has been told.
             state.drop_cursor(f"verdict:{pid}:{iid}")
+            state.drop_cursor(f"trying:{pid}:{iid}")
             state.drop_cursor(f"failing:{key}")
             state.set_cursor(f"skipped:{pid}:{iid}", json.dumps({
                 "sha": sha, "final": True,
