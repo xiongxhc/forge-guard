@@ -7,6 +7,7 @@ import requests
 from .brief import load_brief
 from .config import Config
 from .gitlab import GitLab, GitLabError, rebase_url, rewrite_gitlab_links
+from .lines import find_line
 from .state import State
 
 MARKER = "<!-- forge-guard-review -->"
@@ -84,6 +85,22 @@ def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     except (GitLabError, requests.RequestException):
         return None
 
+def _path(change: dict) -> str:
+    return change.get("new_path") or change.get("old_path") or ""
+
+def _meant(files: list, issue: dict) -> list:
+    # The changed files a finding may be about: the reviewer sometimes shortens a path.
+    name = str(issue["file"])
+    return ([c for c in files if name and _path(c) == name]
+            or [c for c in files if name and _path(c).endswith(f"/{name}")])
+
+def _with_line(issue: dict, files: list) -> dict:
+    # Kept with the finding, because a review that is posted later has no diff any more.
+    found = [(_path(c), line) for c in _meant(files, issue)
+             if (line := find_line(c.get("diff", ""), str(issue.get("quote") or "")))]
+    file, line = found[0] if len(found) == 1 else (issue["file"], None)
+    return {**issue, "file": file, "line": line}
+
 def _build_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
                    brief: str | None = None) -> str:
     parts = []
@@ -99,7 +116,7 @@ def _build_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
     for c in files:
         if c.get("deleted_file"):
             continue
-        path = c.get("new_path") or c.get("old_path") or ""
+        path = _path(c)
         content = _fetch_raw(gl, pid, path, sha)
         if content is None or "\x00" in content[:8192]:
             continue
@@ -329,10 +346,13 @@ def _upsert_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) 
     if not _replace_note(gl, pid, iid, body, bots):
         gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=_no_commands(body))
 
-def _render_note(v: dict, sha: str) -> str:
+def _render_note(v: dict, project: dict, sha: str, cfg: Config) -> str:
+    blob = rebase_url(f"{project['web_url']}/-/blob/{sha}/", cfg.gitlab_url)
     lines = [MARKER, f"**forge-guard review — {v['verdict']}**", "", v["summary"], ""]
     for i in v.get("issues", []):
-        lines.append(f"- **{i['severity']}** `{i['file']}` — {i['note']}")
+        place = (f"[`{i['file']}:{i['line']}`]({blob}{quote(i['file'])}#L{i['line']})"
+                 if i.get("line") else f"`{i['file']}`")
+        lines.append(f"- **{i['severity']}** {place} — {i['note']}")
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
@@ -366,7 +386,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
              sha: str, verdict: dict, bots: list[GitLab]) -> None:
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
     clean, n = verdict["verdict"] == "clean", len(verdict.get("issues", []))
-    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, sha), cfg), bots)
+    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, project, sha, cfg), cfg), bots)
     after_merge = f"🔎 Reviewed after merge: {mr['title']}, " + ("no issues" if clean else f"{n} issue(s)")
     if mr.get("state") == "merged":
         title = after_merge
@@ -516,7 +536,8 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
                 issues=json.dumps(v["issues"], ensure_ascii=False),
                 context=context, diff=diff), cfg, final=True)
             _clear_unknown_limit(state, cfg)
-        _render_note(v, sha)  # an incomplete answer fails here; once kept, it would fail for ever
+        v = {**v, "issues": [_with_line(i, files) for i in v.get("issues", [])]}
+        _render_note(v, project, sha, cfg)  # an incomplete answer fails here; once kept, it would fail for ever
         state.set_cursor(f"verdict:{pid}:{iid}", json.dumps({"sha": sha, "verdict": v}))
         state.save(cfg.state_path)
     if cfg.review_provider == "claude":

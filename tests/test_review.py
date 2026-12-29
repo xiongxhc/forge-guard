@@ -2055,3 +2055,61 @@ def test_only_the_second_check_may_answer_with_ten_findings(tmp_path):
     with patch("forgeguard.review.run_codex", return_value=ISSUES) as model:
         run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
     assert [call.args[2] for call in model.call_args_list] == [False, True]
+
+def _review_with(tmp_path, changes, *answers, **env):
+    # One open merge request with these changes. Gives the prompts, the posted notes and the chat.
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), **env))
+    _listed(opened=[_mr()]); _serve(5)
+    responses.replace("GET", CHANGES, json={"changes": changes})
+    fk = FakeFeishu()
+    with patch("forgeguard.review.run_claude", side_effect=list(answers)) as model:
+        run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+    return [c.args[0] for c in model.call_args_list], [b["body"] for b in _bodies("POST", "/notes")], fk
+
+def _issues(*found):
+    return {"verdict": "issues", "summary": "bad", "tests_opinion": "none", "issues": [
+        {"severity": "high", "file": file, "quote": quote, "note": "breaks"} for file, quote in found]}
+
+@responses.activate
+def test_finding_links_to_its_line(tmp_path):
+    found = _issues(("src/app.py", "first = 1"))
+    _, notes, _ = _review_with(tmp_path, [
+        {"new_path": "src/app.py", "diff": "@@ -0,0 +1 @@\n+first = 1\n"}], found, found)
+    assert ("- **high** [`src/app.py:1`](https://gitlab.example.com/g/app/-/blob/head1/src/app.py#L1) — breaks"
+            in notes[0])
+
+@pytest.mark.parametrize("found", [
+    _issues(("src/app.py", "second = 2")), _issues(("src/app.py", "")), _issues(("ghost.py", "first = 1")),
+    {**ISSUES, "issues": [{"severity": "high", "file": "src/app.py", "note": "breaks"}]},   # saved by an older version
+    {**ISSUES, "issues": [{"severity": "high", "file": "src/app.py", "note": "breaks", "line": 7}]}])    # a guess
+@responses.activate
+def test_finding_without_a_matching_line_names_the_file(tmp_path, found):
+    _, notes, _ = _review_with(tmp_path, [
+        {"new_path": "src/app.py", "diff": "@@ -0,0 +1 @@\n+first = 1\n"}], found, found)
+    assert f"- **high** `{found['issues'][0]['file']}` — breaks" in notes[0] and "/-/blob/" not in notes[0]
+
+ONE_LINE = "@@ -0,0 +1 @@\n+first = 1\n"
+
+@pytest.mark.parametrize("paths, file, place", [
+    (["src/app.py", "src/other.py"], "app.py", "src/app.py:1"),
+    (["app.py", "src/app.py"], "app.py", "app.py:1"),            # the full path wins
+    (["a/app.py", "b/app.py"], "app.py", "app.py"),              # either could be meant
+    (["src/myapp.py"], "app.py", "app.py")])
+@responses.activate
+def test_shortened_path_links_only_when_it_is_clear(tmp_path, paths, file, place):
+    found = _issues((file, "first = 1"))
+    _, notes, _ = _review_with(tmp_path, [{"new_path": p, "diff": ONE_LINE} for p in paths], found, found)
+    assert f"`{place}`" in notes[0] and ("/-/blob/" in notes[0]) == place.endswith(":1")
+
+@responses.activate
+def test_link_survives_special_characters_and_a_later_posting(tmp_path):
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    _listed(opened=[_mr()]); _serve(5)
+    responses.replace("GET", CHANGES, json={"changes": [{"new_path": "app/(x)/[id] a.tsx", "diff": ONE_LINE}]})
+    responses.replace("POST", NOTES, status=500)
+    responses.post(NOTES, json={"id": 1}); responses.get(MR, json=_mr())
+    with patch("forgeguard.review.run_claude", return_value=_issues(("app/(x)/[id] a.tsx", "first = 1"))):
+        run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
+    assert deliver_waiting(State.load(cfg.state_path), FakeFeishu(), cfg, [GitLab(cfg)]) == 0
+    failed, posted = [b["body"] for b in _bodies("POST", "/notes")]
+    assert failed == posted and "/-/blob/head1/app/%28x%29/%5Bid%5D%20a.tsx#L1) — breaks" in posted
