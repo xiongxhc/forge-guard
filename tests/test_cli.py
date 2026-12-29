@@ -1,8 +1,11 @@
+import fcntl
+import threading
 import pytest
 import responses
+from unittest.mock import Mock
 from urllib.parse import parse_qs, urlsplit
 from forgeguard.config import load_config
-from forgeguard.gitlab import GitLab
+from forgeguard.gitlab import GitLab, GitLabError
 from forgeguard.state import State
 from forgeguard.cli import main, run_sweep
 from tests.test_config import BASE
@@ -13,8 +16,8 @@ class FakeFeishu:
     usermap: dict = {}
     def open_id(self, name): return self.usermap.get(name or "")
     def __init__(self): self.sent, self.posts = [], []
-    def notify(self, text, at_gitlab_user=None): self.sent.append((text, at_gitlab_user))
-    def notify_post(self, title, lines, at_gitlab_user=None):
+    def notify(self, text, at_gitlab_user=None, once=None): self.sent.append((text, at_gitlab_user))
+    def notify_post(self, title, lines, at_gitlab_user=None, once=None):
         self.posts.append((title, lines, at_gitlab_user))
 
 def _project_fixtures(tip):
@@ -236,3 +239,70 @@ def test_review_gives_every_run_all_bot_accounts(tmp_path, monkeypatch):
     assert main(["review"]) == 0
     assert [gl.s.headers["PRIVATE-TOKEN"] for gl, _ in seen] == ["tok", "tok2"]
     assert all(bots == [gl for gl, _ in seen] for _, bots in seen)
+
+def _env(tmp_path, monkeypatch, **extra):
+    for k, v in dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), **extra).items():
+        monkeypatch.setenv(k, v)
+    return str(tmp_path / "s.json")
+
+def _in_background(command):
+    job = threading.Thread(target=main, args=([command],), daemon=True)
+    job.start()
+    return job
+
+def test_sweep_waits_for_a_running_review_and_keeps_its_records(tmp_path, monkeypatch):
+    # Both read the state once and write it back whole.
+    path = _env(tmp_path, monkeypatch)
+    sweeps = []
+    def review(gl, state, feishu, cfg, cursor_key, bots):
+        sweeps.append(_in_background("sweep"))      # the timers fire in the same second
+        sweeps[0].join(0.3)
+        state.set_cursor("reviewed:7:5", "head1")
+        state.save(cfg.state_path)
+        return {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+    def sweep(gl, state, feishu, cfg, seen):
+        state.set_tip(7, "main", "t1")
+        state.save(cfg.state_path)
+        return {"projects": 1, "protected": 0, "force_push": 0, "unmr": 0, "errors": 0}
+    monkeypatch.setattr("forgeguard.review.run_review_tick", review)
+    monkeypatch.setattr("forgeguard.cli.run_sweep", sweep)
+    held = open(path + ".lock", "w")
+    fcntl.flock(held, fcntl.LOCK_EX)                # the review itself waits its turn, too
+    first = _in_background("review")
+    first.join(0.3)
+    assert first.is_alive() and not sweeps
+    held.close()
+    first.join(5); sweeps[0].join(5)
+    st = State.load(path)
+    assert st.get_cursor("reviewed:7:5") == "head1" and st.get_tip(7, "main") == "t1"
+
+def test_brief_does_not_wait_for_the_state(tmp_path, monkeypatch):
+    path = _env(tmp_path, monkeypatch)
+    monkeypatch.setattr("forgeguard.brief.run_brief_sweep", lambda gl, cfg, seen: {"projects": 1})
+    with open(path + ".lock", "w") as held:
+        fcntl.flock(held, fcntl.LOCK_EX)
+        job = _in_background("brief")
+        job.join(5)
+        assert not job.is_alive()
+
+def test_failing_account_is_reported_once_and_the_others_still_run(tmp_path, monkeypatch, capsys):
+    _env(tmp_path, monkeypatch, FORGEGUARD_GITLAB_EXTRA_TOKENS="tok2")
+    fk, ran = FakeFeishu(), []
+    fk.notify = Mock(side_effect=[RuntimeError("feishu is down"), None, None])
+    monkeypatch.setattr("forgeguard.cli.Feishu", lambda cfg: fk)
+    def tick(gl, state, feishu, cfg, cursor_key, bots):
+        ran.append(cursor_key)
+        if broken and gl is bots[0]:
+            raise GitLabError(401, "/merge_requests")
+        return {"reviewed": 1, "skipped_large": 0, "failed": 0, "merged_unreviewed": 0}
+    monkeypatch.setattr("forgeguard.review.run_review_tick", tick)
+    codes, reports = [], []
+    for broken in (True, True, True, False, True):
+        codes.append(main(["review"]))
+        reports.append(fk.notify.call_count)
+    assert ran == ["mr_updated_after", "mr_updated_after:1"] * 5
+    assert reports == [1, 2, 2, 2, 3]          # refused once, told, silent, recovered, told again
+    assert "account 1" in fk.notify.call_args.args[0] and "GitLab 401" in fk.notify.call_args.args[0]
+    assert {c.kwargs.get("once") for c in fk.notify.call_args_list} == {"accountfail:0"}
+    assert codes == [1, 1, 1, 0, 1]            # a failed run stays visible to the service manager
+    assert "{'reviewed': 1, 'skipped_large': 0, 'failed': 1," in capsys.readouterr().out

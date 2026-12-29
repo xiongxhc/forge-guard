@@ -1,5 +1,5 @@
 from __future__ import annotations
-import json
+import hashlib, json
 import requests
 from .config import Config
 
@@ -37,25 +37,29 @@ class Feishu:
             self._token = r["tenant_access_token"]
         return self._token
 
-    def _send(self, msg_type: str, content: dict) -> None:
+    def _send(self, msg_type: str, content: dict, once: str | None) -> None:
+        # once: what the message is about. Feishu sends one message per uuid, so trying
+        # again after its answer got lost does not send it twice.
         r = requests.post(
             f"{_BASE}/im/v1/messages?receive_id_type=chat_id",
             headers={"Authorization": f"Bearer {self._tenant_token()}"},
             json={"receive_id": self.cfg.feishu_chat_id,
                   "msg_type": msg_type,
-                  "content": json.dumps(content)},
+                  "content": json.dumps(content)}
+            | ({"uuid": hashlib.sha1(once.encode()).hexdigest()} if once else {}),
             timeout=30).json()
         if r.get("code") != 0:
             raise RuntimeError(f"feishu send error: {r}")
 
-    def notify(self, text: str, at_gitlab_user: str | None = None) -> None:
+    def notify(self, text: str, at_gitlab_user: str | None = None,
+               once: str | None = None) -> None:
         open_id = self.open_id(at_gitlab_user)
         if open_id:
             text = f'<at user_id="{open_id}"></at> {text}'
-        self._send("text", {"text": text})
+        self._send("text", {"text": text}, once)
 
     def notify_post(self, title: str, lines: list,
-                    at_gitlab_user: str | None = None) -> None:
+                    at_gitlab_user: str | None = None, once: str | None = None) -> None:
         # lines: Feishu post content — a list of lines, each a list of
         # {"tag": "text"|"a", ...} segments.
         open_id = self.open_id(at_gitlab_user)
@@ -63,4 +67,4 @@ class Feishu:
             lines = [[{"tag": "at", "user_id": open_id}]] + lines
         elif at_gitlab_user:
             lines = [[{"tag": "text", "text": f"@{at_gitlab_user}"}]] + lines
-        self._send("post", {"zh_cn": {"title": title, "content": lines}})
+        self._send("post", {"zh_cn": {"title": title, "content": lines}}, once)
