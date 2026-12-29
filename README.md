@@ -48,7 +48,8 @@ template.
   files is reviewed in groups of up to ten related files (a controller, its
   service, its mapper and their tests stay together), four groups at a time. The
   second pass then judges all findings together, and the note keeps the ten
-  most severe. This takes one reviewer call per group instead of one per MR.
+  most severe. This takes one reviewer call per group instead of one per MR, and
+  there are at most twelve groups: above about 100 files they get larger instead.
   Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also

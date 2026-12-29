@@ -56,3 +56,17 @@ def test_every_file_is_in_exactly_one_group_of_at_most_ten():
         assert all(0 < len(g) <= 10 for g in groups)
         if len(changes) > 10:                        # whatever the order they come in
             assert groups == group_files(rng.sample(changes, len(changes)))
+
+@pytest.mark.parametrize("count, sizes", [
+    (100, [10] * 10), (120, [10] * 12), (121, [11] * 11), (300, [25] * 12), (1000, [84] * 11 + [76])])
+def test_twelve_groups_are_enough_for_any_number_of_files(count, sizes):
+    groups = group_files(_changes(*[f"src/a{i:04}.py" for i in range(count)]))
+    assert [len(g) for g in groups] == sizes
+
+def test_features_stay_whole_when_the_groups_get_larger():
+    paths = [f"src/{layer}/Name{i:02}{layer}.java" for i in range(40)
+             for layer in ("Controller", "Service", "ServiceImpl", "Mapper", "Dao", "DTO")]
+    groups = _paths(group_files(_changes(*paths)))
+    assert len(groups) <= 12 and sorted(p for g in groups for p in g) == sorted(paths)
+    homes = [{n for n, g in enumerate(groups) if any(f"/Name{i:02}" in p for p in g)} for i in range(40)]
+    assert all(len(home) == 1 for home in homes)
