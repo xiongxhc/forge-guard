@@ -1071,3 +1071,49 @@ def test_failed_chat_message_is_retried_without_reviewing_again(tmp_path):
         second = run_review_tick(GitLab(cfg), State.load(cfg.state_path), working, cfg)
     assert (first["failed"], second["reviewed"]) == (1, 1)
     assert rc.call_count == 2 and len(working.posts) == 1
+
+CLEAN_VERDICT = {"verdict": "clean", "summary": "ok", "issues": [], "tests_opinion": "fine"}
+CHANGES = f"{API}/projects/7/merge_requests/5/changes"
+NOTES = f"{API}/projects/7/merge_requests/5/notes"
+APPROVE = f"{API}/projects/7/merge_requests/5/approve"
+
+def _calls(method, part):
+    return [c.request for c in responses.calls
+            if c.request.method == method and part in c.request.url]
+
+def _bodies(method, part):
+    return [{k: v[0] for k, v in parse_qs(r.body or "").items()} for r in _calls(method, part)]
+
+@responses.activate
+def test_review_belongs_to_the_version_that_was_read(tmp_path):
+    # Someone pushed between the listing (head1) and the read of the changes.
+    new = "b" * 40
+    _one_mr([])
+    responses.replace("GET", CHANGES, json={
+        "sha": new, "changes": [{"new_path": "src/app.py", "diff": "+ hello"}]})
+    responses.get(f"{API}/projects/7/repository/files/src%2Fapp.py/raw", body="hello")
+    responses.post(NOTES, json={"id": 1})
+    responses.post(APPROVE, json={})
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
+    assert {parse_qs(r.url.split("?")[1])["ref"][0]
+            for r in _calls("GET", "/repository/files/")} == {new}
+    assert _bodies("POST", "/notes")[0]["body"].splitlines()[-1] == "_Reviewed commit bbbbbbbb_"
+    assert _bodies("POST", "/approve") == [{"sha": new}]
+    assert f"https://gitlab.example.com/g/app/-/commit/{new}" in str(fk.posts)
+    assert "head1" not in str(fk.posts)
+    assert st.get_cursor("reviewed:7:5") == new
+
+@responses.activate
+def test_approval_refused_for_a_newer_version_is_not_an_error(tmp_path):
+    _one_mr([])
+    responses.post(NOTES, json={"id": 1})
+    responses.post(APPROVE, status=409, match=[matchers.urlencoded_params_matcher({"sha": "head1"})])
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st = State.load(cfg.state_path)
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        out = run_review_tick(GitLab(cfg), st, FakeFeishu(), cfg)
+    assert (out["reviewed"], out["failed"]) == (1, 0)
+    assert st.get_cursor("reviewed:7:5") == "head1"

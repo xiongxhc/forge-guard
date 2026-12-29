@@ -306,20 +306,21 @@ def _upsert_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) 
     if not _replace_note(gl, pid, iid, body, bots):
         gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=body)
 
-def _render_note(v: dict) -> str:
+def _render_note(v: dict, sha: str) -> str:
     lines = [MARKER, f"**forge-guard review — {v['verdict']}**", "", v["summary"], ""]
     for i in v.get("issues", []):
         lines.append(f"- **{i['severity']}** `{i['file']}` — {i['note']}")
-    lines += ["", f"_Tests: {v.get('tests_opinion', '')}_"]
+    lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
 def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
              sha: str, verdict: dict, bots: list[GitLab]) -> None:
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
-    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict), cfg), bots)
+    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, sha), cfg), bots)
     if verdict["verdict"] == "clean":
         try:
-            gl.post(f"/projects/{pid}/merge_requests/{iid}/approve")
+            # GitLab refuses this when there is a newer version, which gets its own review.
+            gl.post(f"/projects/{pid}/merge_requests/{iid}/approve", sha=sha)
         except GitLabError:
             pass
         title = f"✅ Approved: {mr['title']}"
@@ -345,8 +346,9 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:
-    pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
+    pid, iid = mr["project_id"], mr["iid"]
     changes = gl.get(f"/projects/{pid}/merge_requests/{iid}/changes")
+    sha = changes.get("sha") or mr["sha"]  # someone may have pushed since the MR was listed
     files = changes.get("changes", [])
     diff = "\n".join(c.get("diff", "") for c in files)
     # Truncation is only what GitLab itself marks (changes_count
