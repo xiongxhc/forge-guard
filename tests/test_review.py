@@ -2578,9 +2578,9 @@ def test_note_names_the_files_that_nobody_could_read(tmp_path, count, line):
 
 @pytest.mark.parametrize("others_work, tried", [
     (True, [0, 5, 20, 80, 320]),                       # this change is the problem
-    (False, list(range(0, 400, 5)))])                  # the model is: nothing may wait long after it is back
+    (False, [0, 5, *range(20, 400, 30)])])             # perhaps the model is: at most 30 minutes
 @responses.activate
-def test_pause_grows_only_while_other_reviews_work(tmp_path, others_work, tried):
+def test_pause_grows_beyond_30_minutes_only_while_other_reviews_work(tmp_path, others_work, tried):
     cfg, st, fk = _scan(tmp_path)
     asked = []
     def tick(minute, answer):
@@ -2598,8 +2598,8 @@ def test_pause_grows_only_while_other_reviews_work(tmp_path, others_work, tried)
         tick(minute, answer)
     assert asked == tried
     assert len([text for text, _ in fk.sent if "/merge_requests/5" in text]) == 1
-    if not others_work:
-        assert tick(400, lambda prompt: CLEAN_VERDICT)["reviewed"] == 2
+    if not others_work:        # the model is back: that the other one works now makes no longer pause
+        assert [tick(m, lambda prompt: CLEAN_VERDICT)["reviewed"] for m in (400, 405, 410)] == [1, 1, 2]
 
 def _raw(path, **answer):
     responses.get(f"{API}/projects/7/repository/files/{review.quote(path, safe='')}/raw", **answer)
@@ -2641,3 +2641,13 @@ def test_file_with_nothing_to_read_is_not_called_unread(tmp_path, change, named)
     responses.reset(); _raw("src/run.sql", body="content")
     prompts, _, _ = _review_with(tmp_path / "2", [{"new_path": "src/run.sql", **change}, *_many(12)], lambda prompt: CLEAN_VERDICT)
     assert any("==== src/run.sql ====" in prompt for prompt in prompts) == named      # nor is it read for nothing
+
+@pytest.mark.parametrize("others_work, tried", [
+    (lambda minute: minute == 0, [0, 5, *range(20, 1000, 30)]),            # an outage begins: old success, no proof
+    (lambda minute: minute < 100, [0, 5, 20, 80, 320, 560, 800]),          # it does not get shorter again
+    (lambda minute: minute >= 100, [0, 5, 20, 50, 80, 110, 170, 410, 650, 890])])      # grows on from there
+@responses.activate
+def test_pause_follows_what_the_other_reviews_do(tmp_path, others_work, tried):
+    run, _, _ = _open_change(tmp_path, 1)
+    assert tried == [m for m in range(0, 1000, 5)
+                     if run(_fails("+line01"), _minute(m), others_work=others_work(m))[0]]

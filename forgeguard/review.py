@@ -81,6 +81,7 @@ RULES_CAP = 16_000       # bytes of the rules file injected into the prompt
 FILE_CAP = 100_000       # per-file content cap in files mode
 MERGED_REVIEWS = 5       # reviews of already merged MRs per run
 PAUSES = (5, 15, 60, 240)  # minutes until a failed review of the same version is tried again
+OUTAGE_PAUSE = 30        # the longest one while no other review works either
 
 def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     # Context is advisory: any fetch failure degrades the review to less
@@ -524,7 +525,7 @@ def _review_all(run, prompts: dict[str, str], cfg: Config, answers: dict[str, di
 
 def _trying(state: State, mr: dict) -> dict:
     # What there is of a version whose review is not finished: the answers so far, by their
-    # prompt, the last try, and which of the PAUSES follows it (0: it has not failed yet).
+    # prompt, the last try, and the minutes to wait after it (0: it has not failed yet).
     known = json.loads(state.get_cursor(f"trying:{mr['project_id']}:{mr['iid']}") or "{}")
     return known if known.get("sha") == mr["sha"] else {
         "sha": mr["sha"], "answers": {}, "pause": 0, "tried": datetime.now(timezone.utc).isoformat()}
@@ -532,15 +533,17 @@ def _trying(state: State, mr: dict) -> dict:
 def _resting(state: State, mr: dict) -> bool:
     trying = _trying(state, mr)
     waited = datetime.now(timezone.utc) - _event_time(trying["tried"])
-    return trying["pause"] > 0 and waited < timedelta(minutes=PAUSES[trying["pause"] - 1])
+    return waited < timedelta(minutes=trying["pause"])
 
 def _rest(state: State, mr: dict) -> None:
-    # The pause grows only when another review has worked since the last try. Otherwise the model is
-    # the problem, and nothing should wait long once it is back.
+    # Without another review that has worked since the last try, the model may be the problem, and
+    # nothing should wait long once it is back.
     trying = _trying(state, mr)
     worked = _event_time(state.get_cursor("model_worked"))
-    if trying["pause"] == 0 or worked and worked >= _event_time(trying["tried"]):
-        trying["pause"] = min(trying["pause"] + 1, len(PAUSES))
+    longer = min((p for p in PAUSES if p > trying["pause"]), default=PAUSES[-1])
+    if not worked or worked < _event_time(trying["tried"]):
+        longer = max(trying["pause"], min(longer, OUTAGE_PAUSE))
+    trying["pause"] = longer
     trying["tried"] = datetime.now(timezone.utc).isoformat()
     state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
 
