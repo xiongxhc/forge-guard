@@ -664,7 +664,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             if project["path_with_namespace"] in cfg.exclude:
                 continue
             if _skip_reason(state, cfg, mr) is None:
-                if not budget:
+                if budget <= 0:
                     held = True
                     continue
                 if _review_merged(gl, state, feishu, cfg, project, mr, bots) == "reviewed":

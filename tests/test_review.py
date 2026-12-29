@@ -1798,3 +1798,15 @@ def test_finished_review_is_posted_although_the_change_is_gone(tmp_path):
         assert run_review_tick(GitLab(cfg), st, fk, cfg)["reviewed"] == 1
     model.assert_not_called()
     assert _titles(fk) == ["🔎 Reviewed after merge: mr 5, 1 issue(s)"]
+
+@responses.activate
+def test_limit_per_run_holds_when_a_waiting_review_fails_again(tmp_path, monkeypatch):
+    monkeypatch.setattr(review, "MERGED_REVIEWS", 0)          # all used up
+    cfg, st, fk = _waiting_review(tmp_path)
+    st.set_cursor("mr_updated_after:merged", BASELINE)
+    responses.get(f"{API}/projects/7", status=500)            # only the first time
+    _listed(merged=[_merged(5), _merged(6)]); _serve(5); _serve(6)
+    with patch("forgeguard.review.run_reviewer", return_value=CLEAN_VERDICT) as model:
+        run_review_tick(GitLab(cfg), st, fk, cfg)
+    model.assert_not_called()
+    assert st.get_cursor("mr_updated_after:merged") == BASELINE
