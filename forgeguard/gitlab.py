@@ -1,4 +1,5 @@
 from __future__ import annotations
+from functools import cached_property
 from urllib.parse import urlsplit, urlunsplit
 import re
 import requests
@@ -39,6 +40,10 @@ class GitLab:
         self.cfg = cfg
         self.s = requests.Session()
         self.s.headers["PRIVATE-TOKEN"] = token or cfg.token
+
+    @cached_property
+    def user_id(self) -> int:
+        return self.get("/user")["id"]
 
     def _url(self, path: str) -> str:
         return f"{self.cfg.gitlab_url}/api/v4{path}"

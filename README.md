@@ -41,8 +41,9 @@ template.
   even though CE can't require it), and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
   positives before anything is posted. Fail-closed visibility: a failed
-  review fires a Feishu alert once per MR head, and an oversized MR fires
-  one alert per MR (subsequent pushes only refresh the MR note) telling
+  review fires a Feishu alert once per MR head (a finished review that could
+  not be posted is posted on the next tick, without another model call), and
+  an oversized MR fires one alert per MR (subsequent pushes only refresh the MR note) telling
   the author how to opt into a full review by label, and when GitLab
   truncates a large MR's diff (blank per-file diffs, `changes_count`
   "N+") no review is run at all — a review of a fragment reads like a
@@ -91,7 +92,7 @@ launchd/cron wrappers before the CLI runs.
 | `FORGEGUARD_GITLAB_URL` | yes | — | GitLab base URL. Also the URL-rebase target — if your instance's configured hostname is unreachable (GitLab returns it in `web_url`), every URL surfaced anywhere is rebased to this host. |
 | `FORGEGUARD_GITLAB_LINK_ORIGINS` | no | empty | Comma-separated legacy GitLab origins, e.g. `https://gitlab.internal.example,http://gitlab.internal.example`. Exact matching origins in published review notes, Feishu summaries and review failure messages are rewritten to `FORGEGUARD_GITLAB_URL`; other URLs stay unchanged. Origins cannot contain credentials, paths, queries or fragments. This changes future output, not existing notes or source material. |
 | `FORGEGUARD_GITLAB_TOKEN` | yes | — | Primary PAT; sweep/brief selection is membership-based even for admins (see Requirements). |
-| `FORGEGUARD_GITLAB_EXTRA_TOKENS` | no | — | Comma-separated extra Maintainer tokens for groups the primary token can't reach. Sweep and review run once per token; projects are deduped by id, review MR cursors are per-token, and per-MR SHA cursors prevent duplicate reviews across overlapping token views. |
+| `FORGEGUARD_GITLAB_EXTRA_TOKENS` | no | — | Comma-separated extra Maintainer tokens for groups the primary token can't reach. Sweep and review run once per token; projects are deduped by id, review MR cursors are per-token, and per-MR SHA cursors prevent duplicate reviews across overlapping token views. When several of the bot accounts can see a merge request, the one that wrote the review note edits it, because GitLab lets only the author do so. |
 | `FORGEGUARD_FEISHU_APP_ID` | yes | — | Feishu app ID for the tenant-access-token exchange. |
 | `FORGEGUARD_FEISHU_APP_SECRET` | yes | — | Feishu app secret. |
 | `FORGEGUARD_FEISHU_CHAT_ID` | yes | — | Chat ID of the notification group. |

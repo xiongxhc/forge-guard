@@ -1,7 +1,8 @@
 import json, time, pytest, responses
 from pathlib import Path
 from urllib.parse import parse_qs
-from unittest.mock import patch
+from unittest.mock import Mock, patch
+from responses import matchers
 from forgeguard.config import load_config
 from forgeguard.gitlab import GitLab
 from forgeguard.state import State
@@ -558,7 +559,9 @@ def test_truncated_diff_not_reviewed_and_alerted_once(tmp_path):
 
 @responses.activate
 def test_truncated_diff_replaces_stale_review_note(tmp_path):
-    _truncated_mr(existing_note={"id": 42, "body": "<!-- forge-guard-review -->\n**forge-guard review — issues**\nold"})
+    _truncated_mr(existing_note={"id": 42, "body": "<!-- forge-guard-review -->\n**forge-guard review — issues**\nold",
+                                 "author": {"id": 1}})
+    responses.get(f"{API}/user", json={"id": 1})
     responses.put(f"{API}/projects/7/merge_requests/8/notes/42", json={"id": 42})
     cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
     with patch("forgeguard.review.run_claude"):
@@ -988,3 +991,83 @@ def test_footer_configurable_and_droppable(tmp_path):
             run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
         last = fk.posts[0][1][-1]
         assert (last == expect) if expect else (last[0]["text"] == "review by claude")
+
+def _one_mr(notes):
+    responses.get(f"{API}/merge_requests", json=[{
+        "iid": 5, "project_id": 7, "sha": "head1", "title": "feat: x", "description": "",
+        "target_branch": "main", "author": {"username": "alice"},
+        "updated_at": "2026-08-07T10:00:00Z",
+        "web_url": "https://gitlab.internal.example/g/app/-/merge_requests/5"}],
+        headers={"X-Next-Page": ""})
+    responses.get(f"{API}/projects/7", json={
+        "path_with_namespace": "g/app", "web_url": "https://gitlab.internal.example/g/app"})
+    responses.get(f"{API}/projects/7/merge_requests/5/changes",
+                  json={"changes": [{"diff": "+ hello"}]})
+    responses.get(f"{API}/projects/7/merge_requests/5/notes", json=notes,
+                  headers={"X-Next-Page": ""})
+    for token, user in (("tok", 1), ("tok2", 2)):
+        responses.get(f"{API}/user", json={"id": user},
+                      match=[matchers.header_matcher({"PRIVATE-TOKEN": token})])
+
+def _note_writes():
+    return [(c.request.method, c.request.headers["PRIVATE-TOKEN"]) for c in responses.calls
+            if "/notes" in c.request.url and c.request.method != "GET"]
+
+ISSUES = {"verdict": "issues", "summary": "bad", "tests_opinion": "none",
+          "issues": [{"severity": "high", "file": "a.py", "note": "crashes on empty input"}]}
+
+@responses.activate
+def test_review_note_is_edited_by_the_bot_that_wrote_it(tmp_path):
+    # Overlapping token views let any bot pick up an MR; GitLab answers 403 to all but the author.
+    _one_mr([{"id": 42, "body": f"{review.MARKER}\nold", "author": {"id": 2}}])
+    note = f"{API}/projects/7/merge_requests/5/notes/42"
+    responses.put(note, status=403, match=[matchers.header_matcher({"PRIVATE-TOKEN": "tok"})])
+    responses.put(note, json={"id": 42}, match=[matchers.header_matcher({"PRIVATE-TOKEN": "tok2"})])
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    first, second = GitLab(cfg), GitLab(cfg, token="tok2")
+    with patch("forgeguard.review.run_claude", return_value=ISSUES):
+        out = run_review_tick(first, State.load(cfg.state_path), FakeFeishu(), cfg,
+                              bots=[first, second])
+    assert (out["reviewed"], out["failed"]) == (1, 0)
+    assert _note_writes() == [("PUT", "tok2")]
+
+@responses.activate
+def test_marker_note_from_an_unknown_account_gets_a_new_note(tmp_path):
+    # After a token is replaced, nobody can edit the previous bot's note any more.
+    _one_mr([{"id": 42, "body": f"{review.MARKER}\nold", "author": {"id": 99}}])
+    responses.post(f"{API}/projects/7/merge_requests/5/notes", json={"id": 43})
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    with patch("forgeguard.review.run_claude", return_value=ISSUES):
+        out = run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
+    assert (out["reviewed"], out["failed"]) == (1, 0)
+    assert _note_writes() == [("POST", "tok")]
+
+@responses.activate
+def test_failed_publish_is_retried_without_reviewing_again(tmp_path):
+    _one_mr([])
+    responses.post(f"{API}/projects/7/merge_requests/5/notes", status=500)
+    responses.post(f"{API}/projects/7/merge_requests/5/notes", json={"id": 1})
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    fk = FakeFeishu()
+    with patch("forgeguard.review.run_claude", return_value=ISSUES) as rc:
+        first = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+        second = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+    assert (first["failed"], second["reviewed"]) == (1, 1)
+    assert rc.call_count == 2          # one review and its second check, not two of each
+    bodies = [parse_qs(c.request.body)["body"][0] for c in responses.calls
+              if c.request.method == "POST" and "/notes" in c.request.url]
+    assert len(bodies) == 2 and bodies[0] == bodies[1] and "crashes on empty input" in bodies[1]
+    assert not [k for k in State.load(cfg.state_path).d["cursors"] if k.startswith("verdict:")]
+
+@responses.activate
+def test_failed_chat_message_is_retried_without_reviewing_again(tmp_path):
+    _one_mr([])
+    responses.post(f"{API}/projects/7/merge_requests/5/notes", json={"id": 1})
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    broken, working = FakeFeishu(), FakeFeishu()
+    broken.notify_post = Mock(side_effect=RuntimeError("feishu is down"))
+    with patch("forgeguard.review.run_claude", return_value=ISSUES) as rc:
+        first = run_review_tick(GitLab(cfg), State.load(cfg.state_path), broken, cfg)
+        second = run_review_tick(GitLab(cfg), State.load(cfg.state_path), working, cfg)
+    assert (first["failed"], second["reviewed"]) == (1, 1)
+    assert rc.call_count == 2 and len(working.posts) == 1

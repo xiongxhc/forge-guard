@@ -33,6 +33,9 @@ class State:
     def set_cursor(self, name: str, value: str) -> None:
         self.d["cursors"][name] = value
 
+    def drop_cursor(self, name: str) -> None:
+        self.d["cursors"].pop(name, None)
+
     def flag_once(self, key: str) -> bool:
         if key in self.d["flags"]:
             return False
