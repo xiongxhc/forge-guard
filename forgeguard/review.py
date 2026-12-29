@@ -656,18 +656,17 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         if _preparing(mr) and recent:
             held = True  # the cursor would pass its merge date before it is ready
             continue
-        paid = _finished(state, pid, iid, sha) is not None  # posting it needs no model run
         try:
             project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
             if project["path_with_namespace"] in cfg.exclude:
                 continue
             if _skip_reason(state, cfg, mr) is None:
-                if not budget and not paid:
+                if not budget:
                     held = True
                     continue
                 if _review_merged(gl, state, feishu, cfg, project, mr, bots) == "reviewed":
                     out["reviewed"] += 1
-                    budget -= not paid
+                    budget -= 1
                     continue
         except ReviewLimit:
             out["failed"] += 1
@@ -675,7 +674,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             continue
         except (RuntimeError, KeyError, requests.RequestException) as e:
             finished = _finished(state, pid, iid, sha) is not None
-            if not paid and (finished or not isinstance(e, (GitLabError, requests.RequestException))):
+            if finished or not isinstance(e, (GitLabError, requests.RequestException)):
                 budget -= 1
             refused = isinstance(e, GitLabError) and e.status in (403, 404)  # to every account
             if recent and not refused and (finished or _temporary(e)):
