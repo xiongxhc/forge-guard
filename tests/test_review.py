@@ -114,6 +114,23 @@ def test_run_codex_uses_read_only_ephemeral_structured_output(monkeypatch):
 
     assert verdict["verdict"] == "clean"
 
+@pytest.mark.parametrize("final, most", [(False, 4), (True, 10)])
+def test_every_finding_has_to_quote_its_line_and_the_second_check_keeps_ten(final, most):
+    def fake_run(cmd, **kwargs):
+        schema = json.loads(Path(cmd[cmd.index("--output-schema") + 1]).read_text())
+        issues = schema["properties"]["issues"]
+        assert issues["maxItems"] == most
+        assert issues["items"]["required"] == list(issues["items"]["properties"]) == [
+            "severity", "file", "quote", "note"]
+        Path(cmd[cmd.index("--output-last-message") + 1]).write_text(CLEAN)
+        return _proc("")
+    cfg = load_config(dict(BASE, FORGEGUARD_REVIEW_PROVIDER="codex"))
+    with patch("forgeguard.review.subprocess.run", side_effect=fake_run) as run:
+        review.run_reviewer("x", cfg, final=final)
+    run.assert_called_once()
+    for prompt in (review.PROMPT, review.SKEPTIC_PROMPT):
+        assert '"quote":"the changed line the issue is about, copied exactly from the diff"' in prompt
+
 def test_run_codex_command_pins_model_and_high_reasoning(monkeypatch):
     seen = {}
 
@@ -2030,3 +2047,11 @@ def test_day_of_patience_goes_by_the_clock_and_not_by_merge_dates(tmp_path, late
     _run_with(cfg, st, fk, _merged(5), now="2026-08-10T09:00:00Z")
     _run_with(cfg, st, fk, _merged(5), *[_merged(6, at=t) for t in newer], now=later)
     assert _titles(fk) == told
+
+@responses.activate
+def test_only_the_second_check_may_answer_with_ten_findings(tmp_path):
+    _listed(opened=[_mr()]); _serve(5)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), FORGEGUARD_REVIEW_PROVIDER="codex"))
+    with patch("forgeguard.review.run_codex", return_value=ISSUES) as model:
+        run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
+    assert [call.args[2] for call in model.call_args_list] == [False, True]

@@ -14,7 +14,7 @@ MARKER = "<!-- forge-guard-review -->"
 
 PROMPT = """You are reviewing a GitLab merge request for an internal team.
 Respond with ONLY a JSON object, no prose, matching:
-{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","note":"..."}}],"tests_opinion":"..."}}
+{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","quote":"the changed line the issue is about, copied exactly from the diff","note":"..."}}],"tests_opinion":"..."}}
 Rules:
 - Flag ONLY defects where you can state a concrete failure: wrong behavior,
   crash, data loss, security hole, or a specific maintenance trap. Each issue's
@@ -64,7 +64,7 @@ a concrete security consequence supported by the supplied material, with
 remediation that preserves required styles without weakening security. Static
 review does not verify deployed headers or browser behavior; never claim a
 release is verified. Pre-existing issues outside the diff remain out of scope.
-{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","note":"..."}}],"tests_opinion":"..."}}
+{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","quote":"the changed line the issue is about, copied exactly from the diff","note":"..."}}],"tests_opinion":"..."}}
 
 {context}Diff:
 {diff}
@@ -174,9 +174,10 @@ VERDICT_SCHEMA = {
                 "properties": {
                     "severity": {"type": "string", "enum": ["high", "medium", "low"]},
                     "file": {"type": "string"},
+                    "quote": {"type": "string"},
                     "note": {"type": "string"},
                 },
-                "required": ["severity", "file", "note"],
+                "required": ["severity", "file", "quote", "note"],
                 "additionalProperties": False,
             },
         },
@@ -185,6 +186,10 @@ VERDICT_SCHEMA = {
     "required": ["verdict", "summary", "issues", "tests_opinion"],
     "additionalProperties": False,
 }
+# The second check may keep the findings of several first ones.
+FINAL_SCHEMA = {**VERDICT_SCHEMA, "properties": {
+    **VERDICT_SCHEMA["properties"],
+    "issues": {**VERDICT_SCHEMA["properties"]["issues"], "maxItems": 10}}}
 
 def fmt_reset(ts) -> str:
     if not ts:
@@ -236,11 +241,11 @@ def run_claude(prompt: str) -> dict:
     except (ValueError, json.JSONDecodeError) as e:
         raise RuntimeError(f"unparseable claude output: {text[:200]}") from e
 
-def run_codex(prompt: str, model: str) -> dict:
+def run_codex(prompt: str, model: str, final: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix="forgeguard-codex-") as tmp:
         schema_path = Path(tmp) / "verdict-schema.json"
         output_path = Path(tmp) / "verdict.json"
-        schema_path.write_text(json.dumps(VERDICT_SCHEMA))
+        schema_path.write_text(json.dumps(FINAL_SCHEMA if final else VERDICT_SCHEMA))
         cmd = [_codex_binary(), "exec", "--model", model,
                "--config", 'model_reasoning_effort="high"',
                "--disable", "shell_tool", "--disable", "multi_agent",
@@ -275,9 +280,9 @@ def run_codex(prompt: str, model: str) -> dict:
             raise RuntimeError("inconsistent codex verdict and issues")
         return verdict
 
-def run_reviewer(prompt: str, cfg: Config) -> dict:
+def run_reviewer(prompt: str, cfg: Config, final: bool = False) -> dict:
     if cfg.review_provider == "codex":
-        return run_codex(prompt, cfg.review_model)
+        return run_codex(prompt, cfg.review_model, final)
     return run_claude(prompt)
 
 def _clear_unknown_limit(state: State, cfg: Config) -> None:
@@ -509,7 +514,7 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
         if v["verdict"] != "clean" and v.get("issues"):
             v = run_reviewer(SKEPTIC_PROMPT.format(
                 issues=json.dumps(v["issues"], ensure_ascii=False),
-                context=context, diff=diff), cfg)
+                context=context, diff=diff), cfg, final=True)
             _clear_unknown_limit(state, cfg)
         _render_note(v, sha)  # an incomplete answer fails here; once kept, it would fail for ever
         state.set_cursor(f"verdict:{pid}:{iid}", json.dumps({"sha": sha, "verdict": v}))
