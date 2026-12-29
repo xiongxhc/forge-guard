@@ -150,7 +150,8 @@ def _run(command: str, cfg: Config) -> int:
                 try:
                     if not state.flagged(flag):  # reported once, until the account works again
                         feishu.notify(f"⚠️ review run of account {i + 1} of {len(clients)} failed: "
-                                      f"{type(e).__name__}: {str(e)[:160]} — will retry next tick")
+                                      f"{type(e).__name__}: {str(e)[:160]} — will retry next tick",
+                                      once=flag)  # at most one an hour if it comes and goes
                         state.flag_once(flag)
                 except (RuntimeError, requests.RequestException):
                     pass  # the chat is down as well: reported by a later run

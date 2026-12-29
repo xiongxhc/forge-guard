@@ -303,5 +303,6 @@ def test_failing_account_is_reported_once_and_the_others_still_run(tmp_path, mon
     assert ran == ["mr_updated_after", "mr_updated_after:1"] * 5
     assert reports == [1, 2, 2, 2, 3]          # refused once, told, silent, recovered, told again
     assert "account 1" in fk.notify.call_args.args[0] and "GitLab 401" in fk.notify.call_args.args[0]
+    assert {c.kwargs.get("once") for c in fk.notify.call_args_list} == {"accountfail:0"}
     assert codes == [1, 1, 1, 0, 1]            # a failed run stays visible to the service manager
     assert "{'reviewed': 1, 'skipped_large': 0, 'failed': 1," in capsys.readouterr().out
