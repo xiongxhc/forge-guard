@@ -1,0 +1,1 @@
+forgeguard/checklists.py is adapted from open-code-review (https://github.com/alibaba/open-code-review), Copyright 2026 alibaba/open-code-review Contributors, Apache License 2.0. Changed: shortened, and rules on spelling, dead code and style removed.

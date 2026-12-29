@@ -2126,3 +2126,15 @@ def test_both_checks_are_told_which_file_a_diff_belongs_to(tmp_path):
     for prompt in prompts:
         assert "--- src/app.py\n+++ src/app.py\n@@ -0,0 +1 @@\n+first = 1" in prompt
         assert "--- old.py\n+++ new.py\n@@ -1 +1 @@" in prompt
+
+LOOK_FOR = "Look for these defects in particular. The rules above still decide what to report:"
+
+@pytest.mark.parametrize("path, heading", [("src/app.py", "Python:"), ("README.md", None)])
+@responses.activate
+def test_first_check_gets_the_checklist_of_the_changed_languages(tmp_path, path, heading):
+    prompts, _, _ = _review_with(tmp_path, [{"new_path": path, "diff": ONE_LINE}], CLEAN_VERDICT)
+    if heading:
+        assert f"Max 4 issues, most severe first.\n\n{LOOK_FOR}\n{heading}\n- " in prompts[0]
+    else:
+        assert "defects in particular" not in prompts[0]
+    assert "\n\nMR title: mr 5\n" in prompts[0] and "\n\n\n" not in prompts[0].split("MR title")[0]

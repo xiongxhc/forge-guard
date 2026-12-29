@@ -136,6 +136,11 @@ They account for directive fallback and effective nonce/hash policies rather
 than flagging every `unsafe-inline` token. A clean static review does not verify
 deployed headers, browser behavior, or release readiness.
 
+They also carry a short checklist of typical defects for each language that was
+changed: Java, TypeScript and React, SQL and mapper XML, Python. The checklists are
+adapted from [open-code-review](https://github.com/alibaba/open-code-review)
+(Apache-2.0, see `NOTICE`).
+
 In `files` mode the review prompt includes a rules file from the reviewed
 repo itself: `.forgeguard.md` at the repo root, or `CLAUDE.md` if that's
 absent. It is fetched at the MR's head SHA, so every review sees the version

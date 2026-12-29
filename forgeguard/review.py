@@ -5,6 +5,7 @@ from pathlib import Path
 from urllib.parse import quote
 import requests
 from .brief import load_brief
+from .checklists import checklist_for
 from .config import Config
 from .gitlab import GitLab, GitLabError, rebase_url, rewrite_gitlab_links
 from .lines import find_line
@@ -39,7 +40,7 @@ Rules:
 - verdict "issues" only if a high/medium issue survives the rules above, OR
   feature changes clearly lack test changes.
 - Be terse. Max 4 issues, most severe first.
-
+{checklist}
 MR title: {title}
 Target branch: {target}
 Description:
@@ -92,6 +93,11 @@ def _named_diff(files: list) -> str:
     # GitLab's diffs do not say which file they belong to.
     return "\n".join(f"--- {c.get('old_path') or _path(c)}\n+++ {_path(c)}\n{c.get('diff', '')}"
                      for c in files)
+
+def _checklist(files: list) -> str:
+    text = checklist_for(map(_path, files))
+    return ("\nLook for these defects in particular. The rules above still decide what to report:\n"
+            f"{text}\n") if text else ""
 
 def _meant(files: list, issue: dict) -> list:
     # The changed files a finding may be about: the reviewer sometimes shortens a path.
@@ -533,7 +539,7 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
             if cfg.review_mode == "files" else "")
         v = run_reviewer(PROMPT.format(
             title=mr["title"], target=mr["target_branch"],
-            description=mr.get("description") or "",
+            description=mr.get("description") or "", checklist=_checklist(files),
             context=context, diff=_named_diff(files)), cfg)
         _clear_unknown_limit(state, cfg)
         if v["verdict"] != "clean" and v.get("issues"):
