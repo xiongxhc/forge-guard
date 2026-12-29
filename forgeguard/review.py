@@ -108,10 +108,10 @@ def _meant(files: list, issue: dict) -> list:
 
 def _with_line(issue: dict, files: list) -> dict:
     # Kept with the finding, because a review that is posted later has no diff any more.
-    found = [(path_of(c), line) for c in _meant(files, issue)
-             if (line := find_line(c.get("diff", ""), str(issue.get("quote") or "")))]
-    file, line = found[0] if len(found) == 1 else (issue["file"], None)
-    return {**issue, "file": file, "line": line}
+    meant, line = _meant(files, issue), None
+    if len(meant) == 1:  # a short name may fit several files
+        line = find_line(meant[0].get("diff", ""), str(issue.get("quote") or ""))
+    return {**issue, "file": path_of(meant[0]) if line else issue["file"], "line": line}
 
 def _flagged(files: list, issues: list) -> set[str] | None:
     # The files the findings are about. None when one of them names no changed file.

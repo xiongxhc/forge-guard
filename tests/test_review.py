@@ -2103,6 +2103,15 @@ def test_shortened_path_links_only_when_it_is_clear(tmp_path, paths, file, place
     assert f"`{place}`" in notes[0] and ("/-/blob/" in notes[0]) == place.endswith(":1")
 
 @responses.activate
+def test_short_name_that_fits_two_files_gives_no_line(tmp_path):
+    # Only one of them has the line now, but the finding may be about the one that lost it.
+    found = _issues(("app.py", "first = 1"))
+    _, notes, _ = _review_with(tmp_path, [
+        {"new_path": "a/app.py", "diff": "@@ -1 +0,0 @@\n-first = 1\n"},
+        {"new_path": "b/app.py", "diff": ONE_LINE}], found, found)
+    assert "- **high** `app.py` — breaks" in notes[0]
+
+@responses.activate
 def test_link_survives_special_characters_and_a_later_posting(tmp_path):
     cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
     _listed(opened=[_mr()]); _serve(5)
