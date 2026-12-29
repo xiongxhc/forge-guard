@@ -1708,3 +1708,42 @@ def test_expired_token_does_not_keep_the_others_from_their_notes(tmp_path, autho
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
         out = run_review_tick(second, State.load(cfg.state_path), FakeFeishu(), cfg, bots=[first, second])
     assert (out["reviewed"], out["failed"]) == (reviewed, 1 - reviewed) and _note_writes() == writes
+
+class LossyFeishu(FakeFeishu):
+    # Takes every message, but the answer to the first gets lost. One message per key, as Feishu.
+    def __init__(self):
+        super().__init__(); self.keys = []
+    def notify_post(self, title, lines, at_gitlab_user=None, once=None):
+        self.keys.append(once)
+        if once is None or once not in self.keys[:-1]:
+            super().notify_post(title, lines, at_gitlab_user)
+        if len(self.keys) == 1:
+            raise requests.ReadTimeout("no answer")
+
+@pytest.mark.parametrize("opened, merged, size, key", [
+    ([_mr()], [], 5, "review:7:5:head1"),
+    ([_mr()], [], 400_000, "skiplarge:7:5:head1"),
+    ([], [_merged()], 400_000, "noreview:7:5:head1"),
+    ([], [_merged(i) for i in (5, 6, 7, 8)], 400_000,
+     "noreview:7:5:head1 noreview:7:6:head1 noreview:7:7:head1 noreview:7:8:head1")])
+@responses.activate
+def test_message_whose_answer_was_lost_is_not_sent_twice(tmp_path, opened, merged, size, key):
+    cfg, st, _ = _scan(tmp_path); fk = LossyFeishu()
+    _listed(opened, merged)
+    for i in (5, 6, 7, 8):
+        _serve(i, diff="x" * size)
+    with patch("forgeguard.review.run_claude", return_value=ISSUES):
+        for _ in range(3):
+            run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert fk.keys == [key, key] and len(fk.posts) == 1
+
+@pytest.mark.parametrize("listed", [_big_mr, _truncated_mr])
+@responses.activate
+def test_skip_message_is_sent_after_a_failed_try(tmp_path, listed):
+    listed()
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    fk.notify_post = Mock(side_effect=[RuntimeError("feishu is down"), None])
+    outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(3)]
+    assert [(o["skipped_large"], o["failed"]) for o in outs] == [(0, 1), (1, 0), (0, 0)]
+    assert fk.notify_post.call_count == 2
