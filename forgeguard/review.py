@@ -487,18 +487,25 @@ def _review_all(run, prompts: list[str], cfg: Config) -> list[dict]:
 
 def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -> dict:
     # Many files are read in groups. One second check then looks at all findings together.
-    groups = group_files([c for c in files if c.get("diff")])  # the others leave nothing to read
+    # GitLab leaves the diff of a very large file empty, but its content can be read.
+    readable = {path_of(c) for c in files if c.get("diff")
+                or path_of(c) in context.contents and not c.get("renamed_file")}
+    unread = ", ".join(path_of(c) for c in files if path_of(c) not in readable)
+    groups = group_files([c for c in files if path_of(c) in readable])
     if len(groups) == 1:
         groups = [files]
     prompts = []
     for group in groups:
         own = {path_of(c) for c in group}
-        others = ", ".join(path_of(c) for c in files if path_of(c) not in own)
+        elsewhere = readable - own
+        others = ", ".join(path_of(c) for c in files if path_of(c) in elsewhere)
         prompts.append(PROMPT.format(
             title=mr["title"], target=mr["target_branch"],
             description=mr.get("description") or "", checklist=_checklist(group),
             others=("Other files changed in this merge request, reviewed separately: "
-                    f"{others}\nTests for this part may be among them.\n\n") if others else "",
+                    f"{others}\nTests for this part may be among them.\n"
+                    + (f"Also changed, but without a diff to read: {unread}\n" if unread else "")
+                    + "\n") if others else "",
             context=context.render(own if others else None), diff=_named_diff(group)))
     run = _run_with_retry if len(groups) > 1 else run_reviewer
     parts = _review_all(run, prompts, cfg)

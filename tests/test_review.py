@@ -2336,3 +2336,20 @@ def test_second_check_of_several_groups_keeps_its_ten_findings_on_both_tries(tmp
     with patch("forgeguard.review.run_codex", side_effect=answer) as model:
         assert run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)["reviewed"] == 1
     assert [call.args[2] for call in model.call_args_list] == [False] * 3 + [True] * 2
+
+@responses.activate
+def test_file_without_a_diff_but_with_content_is_read_in_a_group(tmp_path):
+    # GitLab leaves the diff of a very large file empty. A renamed file has not changed.
+    for path in ("src/big.py", "src/renamed.py"):
+        responses.get(f"{API}/projects/7/repository/files/{path.replace('/', '%2F')}/raw", body="content")
+    changes = _many(12) + [{"new_path": "src/big.py", "diff": ""}, {"new_path": "img/a.png", "diff": ""},
+                           {"new_path": "src/renamed.py", "old_path": "src/before.py", "diff": "", "renamed_file": True}]
+    prompts, _, _ = _review_with(tmp_path, changes, lambda prompt: CLEAN_VERDICT)
+    assert len(prompts) == 2
+    assert sorted("==== src/big.py ====" in p and "+++ src/big.py" in p for p in prompts) == [False, True]
+    for prompt in prompts:
+        separately, = [line for line in prompt.splitlines() if "reviewed separately: " in line]
+        assert ("src/big.py" in separately) == ("+++ src/big.py" not in prompt)
+        assert "a.png" not in separately and "renamed.py" not in separately
+        assert "\nAlso changed, but without a diff to read: img/a.png, src/renamed.py\n" in prompt
+        assert "==== src/renamed.py ====" not in prompt
