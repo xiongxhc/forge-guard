@@ -149,6 +149,9 @@ class ReviewLimit(RuntimeError):
 # Backwards-compatible name for callers/tests written before Codex support.
 ClaudeLimit = ReviewLimit
 
+class NotReady(RuntimeError):
+    """GitLab lists a new MR before its diff exists, and updates it once the diff is there."""
+
 # Claude Code's limit wording has varied ("usage limit reached", "You've hit
 # your session limit · resets 3:30pm"); match the family, not one phrase.
 _LIMIT_TEXT = re.compile(r"(usage|session|weekly|rate) limit|hit your [^.\n]{0,30}limit|limit reached", re.I)
@@ -322,10 +325,6 @@ def _render_note(v: dict, sha: str) -> str:
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
-def _preparing(mr: dict) -> bool:
-    # GitLab lists a new MR before its diff exists, and updates it once the diff is there.
-    return mr.get("prepared_at", "") is None
-
 def _skip_reason(state: State, cfg: Config, mr: dict) -> str | None:
     # Why this version was not reviewed on purpose. Adding the full-review label reopens
     # the question, unless the label cannot change the answer ("final").
@@ -414,6 +413,8 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     # binary, collapsed-generated, or moved files.
     partial = (str(changes.get("changes_count", "")).endswith("+")
                or bool(changes.get("overflow")))
+    if not files and not partial and not changes.get("prepared_at"):
+        raise NotReady("GitLab has not prepared the diff")
     coverage = f"{sum(1 for c in files if c.get('diff'))} of {len(files)}"
     mr_url = rebase_url(mr["web_url"], cfg.gitlab_url)
     full = cfg.full_review_label in (mr.get("labels") or [])
@@ -554,7 +555,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
     if cursor:
         params["updated_after"] = cursor
     mrs = [m for m in gl.get_all("/merge_requests", **params)
-           if cfg.review_match(m["target_branch"]) and not _preparing(m)]
+           if cfg.review_match(m["target_branch"])]
     if cursor and not state.get_cursor(f"{cursor_key}:merged"):
         # Keep the previous scan boundary before opened-MR processing advances it.
         state.set_cursor(f"{cursor_key}:merged", cursor)
@@ -587,6 +588,8 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                                   f"{waiting} MR(s) waiting will be reviewed then.", cfg))
                 merged_reviews = 0
                 break
+            except NotReady:
+                continue
             except (RuntimeError, KeyError, GitLabError, requests.RequestException) as e:
                 out["failed"] += 1
                 # Failure ≠ clean review: surface it once per MR head; the held
@@ -615,7 +618,7 @@ def _event_time(value) -> datetime | None:
 
 
 def _temporary(e: Exception) -> bool:
-    return isinstance(e, requests.RequestException) or (
+    return isinstance(e, (NotReady, requests.RequestException)) or (
         isinstance(e, GitLabError) and (e.status == 429 or e.status >= 500))
 
 def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
@@ -656,9 +659,6 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         # A failure that lasts must not hold the scan for ever: a day behind the newest
         # merge it is reported instead.
         recent = max_updated_at - merged_at < timedelta(days=1)
-        if _preparing(mr) and recent:
-            held = True  # the cursor would pass its merge date before it is ready
-            continue
         try:
             project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
             if project["path_with_namespace"] in cfg.exclude:
@@ -677,11 +677,11 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             continue
         except (RuntimeError, KeyError, requests.RequestException) as e:
             finished = _finished(state, pid, iid, sha) is not None
-            if finished or not isinstance(e, (GitLabError, requests.RequestException)):
+            if finished or not isinstance(e, (GitLabError, NotReady, requests.RequestException)):
                 budget -= 1
             refused = isinstance(e, GitLabError) and e.status in (403, 404)  # to every account
             if recent and not refused and (finished or _temporary(e)):
-                out["failed"] += 1
+                out["failed"] += not isinstance(e, NotReady)
                 held = True
                 continue
             if pid not in projects and not _temporary(e):
