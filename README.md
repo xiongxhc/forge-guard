@@ -57,7 +57,8 @@ template.
   last try, so nothing waits long after an outage of the reviewer. Answers that
   are already there are kept meanwhile, so only the missing ones are asked for
   again. GitLab leaves the diff of a very large file empty; when its content is
-  over the size limit as well, the note names the file as not read.
+  over the size limit as well or cannot be fetched, the note names the file as
+  not read.
   Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also

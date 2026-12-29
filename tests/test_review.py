@@ -2600,3 +2600,44 @@ def test_pause_grows_only_while_other_reviews_work(tmp_path, others_work, tried)
     assert len([text for text, _ in fk.sent if "/merge_requests/5" in text]) == 1
     if not others_work:
         assert tick(400, lambda prompt: CLEAN_VERDICT)["reviewed"] == 2
+
+def _raw(path, **answer):
+    responses.get(f"{API}/projects/7/repository/files/{review.quote(path, safe='')}/raw", **answer)
+
+ODD, SAFE = "x` ![i](https://example.com/i.png) @all `y.sql", "x' ![i](https://example.com/i.png) @all 'y.sql"
+
+@responses.activate
+def test_file_name_cannot_leave_its_code_mark(tmp_path):
+    # Behind a backtick the rest of the name would work as Markdown, here an image and a mention.
+    _raw(ODD + "2", body=BIG)
+    found = _issues((ODD, "first = 1"), (ODD, "not there"))
+    _, notes, _ = _review_with(tmp_path, [{"new_path": ODD, "diff": ONE_LINE}, {"new_path": ODD + "2", "diff": ""}], found, found)
+    assert f"- **high** [`{SAFE}:1`](https://gitlab.example.com/g/app/-/blob/head1/x%60%20%21%5Bi" in notes[0]
+    assert f"- **high** `{SAFE}` — breaks" in notes[0] and f"size limit: `{SAFE}2`" in notes[0]
+    assert ODD not in notes[0] and review._code("a\n`b") == "`a 'b`"
+
+@responses.activate
+def test_file_whose_content_could_not_be_fetched_is_named_too(tmp_path):
+    for path, answer in (("a.sql", {"status": 500}), ("b.sql", {"status": 404}), ("c.sql", {"status": 500}), ("d.sql", {"body": BIG})):
+        _raw(path, **answer)
+    changes = [{"new_path": p, "diff": ONE_LINE if p == "c.sql" else ""} for p in ("a.sql", "b.sql", "c.sql", "d.sql")]
+    _, notes, _ = _review_with(tmp_path, changes, CLEAN_VERDICT)
+    assert [text for text in notes[0].splitlines() if text.startswith("Not read")] == [
+        "Not read, because GitLab gives no diff and the content is over the size limit: `d.sql`",
+        "Not read, because GitLab gives no diff and the content could not be fetched: `a.sql`, `b.sql`"]
+
+MODE = {"diff": "", "a_mode": "100644", "b_mode": "100755"}
+
+@pytest.mark.parametrize("change, named", [
+    (MODE, False), ({"diff": "", "a_mode": "0", "b_mode": "100644", "new_file": True}, True),
+    ({**MODE, "too_large": True}, True), ({**MODE, "collapsed": True}, True),
+    ({"diff": "", "a_mode": "100644", "b_mode": "100644"}, True),
+    ({"diff": "", "renamed_file": True}, False), ({"diff": "", "renamed_file": True, "too_large": True}, True)])
+@responses.activate
+def test_file_with_nothing_to_read_is_not_called_unread(tmp_path, change, named):
+    _raw("src/run.sql", body=BIG)
+    _, notes, _ = _review_with(tmp_path, [{"new_path": "src/run.sql", **change}, *_many(1)], CLEAN_VERDICT)
+    assert ("`src/run.sql`" in notes[0]) == named
+    responses.reset(); _raw("src/run.sql", body="content")
+    prompts, _, _ = _review_with(tmp_path / "2", [{"new_path": "src/run.sql", **change}, *_many(12)], lambda prompt: CLEAN_VERDICT)
+    assert any("==== src/run.sql ====" in prompt for prompt in prompts) == named      # nor is it read for nothing

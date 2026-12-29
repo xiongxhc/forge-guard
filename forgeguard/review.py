@@ -94,6 +94,18 @@ def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
 def _one_line(path: str) -> str:
     return " ".join(path.splitlines())  # a file name may hold a line break
 
+def _code(name: str) -> str:
+    # A file name for the note. A backtick or a line break in it would end the code mark, and the
+    # rest would work as Markdown.
+    return f"`{_one_line(str(name)).replace('`', chr(39))}`"
+
+def _nothing_to_read(change: dict) -> bool:
+    # Only renamed or given another mode. A new file has another mode as well, and GitLab says when
+    # it left a diff out.
+    return not (change.get("diff") or change.get("too_large") or change.get("collapsed")) and bool(
+        change.get("renamed_file")
+        or not change.get("new_file") and change.get("a_mode") != change.get("b_mode"))
+
 def _names(paths: list[str], most: int = 100) -> str:
     more = f" and {len(paths) - most} more" if len(paths) > most else ""
     return ", ".join(map(_one_line, paths[:most])) + more
@@ -133,6 +145,7 @@ class Context:
     rules: str = ""
     contents: dict[str, str] = field(default_factory=dict)
     omitted: list[str] = field(default_factory=list)   # too large to include
+    failed: list[str] = field(default_factory=list)    # GitLab did not give the content
 
     def render(self, paths: set[str] | None = None) -> str:
         """As prompt text, with the full contents of all changed files or only of these."""
@@ -165,7 +178,10 @@ def _fetch_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
             continue
         path = path_of(c)
         content = _fetch_raw(gl, pid, path, sha)
-        if content is None or "\x00" in content[:8192]:
+        if content is None:
+            context.failed.append(path)
+            continue
+        if "\x00" in content[:8192]:
             continue
         if (size := len(content.encode())) > FILE_CAP or size > budget:
             context.omitted.append(path)
@@ -398,14 +414,15 @@ def _render_note(v: dict, project: dict, sha: str, cfg: Config) -> str:
     blob = rebase_url(f"{project['web_url']}/-/blob/{sha}/", cfg.gitlab_url)
     lines = [MARKER, f"**forge-guard review — {v['verdict']}**", "", v["summary"], ""]
     for i in v.get("issues", []):
-        place = (f"[`{i['file']}:{i['line']}`]({blob}{quote(i['file'])}#L{i['line']})"
-                 if i.get("line") else f"`{i['file']}`")
+        place = _code(i["file"])
+        if line := i.get("line"):
+            place = f"[{_code(i['file'] + f':{line}')}]({blob}{quote(i['file'])}#L{line})"
         lines.append(f"- **{i['severity']}** {place} — {i['note']}")
     if v.get("more"):
         lines += ["", "Only the ten most severe findings are listed."]
-    if v.get("unread"):
-        lines += ["", "Not read, because GitLab gives no diff and the content is over the size limit: "
-                  + _names([f"`{path}`" for path in v["unread"]], 10)]
+    for why, paths in v.get("unread", {}).items():
+        lines += ["", f"Not read, because GitLab gives no diff and the content {why}: "
+                  + _names(list(map(_code, paths)), 10)]
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
@@ -535,7 +552,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
     # Many files are read in groups. One second check then looks at all findings together.
     # GitLab leaves the diff of a very large file empty, but its content can be read.
     readable = {path_of(c) for c in files if c.get("diff")
-                or path_of(c) in context.contents and not c.get("renamed_file")}
+                or path_of(c) in context.contents and not _nothing_to_read(c)}
     unread = _names([path_of(c) for c in files if path_of(c) not in readable])
     groups = group_files([c for c in files if path_of(c) in readable])
     if len(groups) == 1:
@@ -578,9 +595,11 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             diff=_named_diff(files)), cfg, final=True)
         _model_worked(state, cfg)
     issues = sorted(v.get("issues", []), key=_severity)[:10]
+    no_diff = [path_of(c) for c in files if not c.get("diff") and not _nothing_to_read(c)]
+    unread = {why: [p for p in no_diff if p in paths] for why, paths in (
+        ("is over the size limit", context.omitted), ("could not be fetched", context.failed))}
     return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10,
-            "unread": [path_of(c) for c in files if path_of(c) in context.omitted
-                       and not c.get("diff") and not c.get("renamed_file")]}
+            "unread": {why: paths for why, paths in unread.items() if paths}}
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:
