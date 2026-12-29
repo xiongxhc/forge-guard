@@ -2254,7 +2254,7 @@ def test_groups_run_four_at_a_time_and_stop_at_a_limit(tmp_path):
             raise ClaudeLimit(None) if "+line11" in prompt else RuntimeError("timed out")
         return CLEAN_VERDICT
     prompts, notes, fk = _review_with(tmp_path, _many(80), answer)
-    assert len(prompts) < 8 and notes == [] and "paused" in fk.sent[0][0]
+    assert len(set(prompts)) < 8 and notes == [] and "paused" in fk.sent[0][0]
     responses.reset(); limit = False
     prompts, notes, _ = _review_with(tmp_path / "2", _many(80), answer)
     assert len(prompts) == 8 and len(notes) == 1 and max(most) == 4
@@ -2268,3 +2268,26 @@ def test_one_clean_group_does_not_hide_the_findings_of_another(tmp_path):
     assert len(prompts) == 3 and "web/b1.ts:1" in notes[0] and _titles(fk) == ["📝 Review: mr 5 — 1 issue(s)"]
     first = {("Python:" in p, "TypeScript and React:" in p) for p in prompts if not _is_second(p)}
     assert first == {(True, False), (False, True)}            # each group with the checklist of its own files
+
+@pytest.mark.parametrize("failures, model_runs, reviewed", [(1, 4, True), (2, 4, False)])
+@responses.activate
+def test_failed_group_is_tried_once_more_on_its_own(tmp_path, failures, model_runs, reviewed):
+    left = [RuntimeError("timed out")] * failures
+    def answer(prompt):
+        if "+line11" in prompt and left:
+            raise left.pop()
+        return CLEAN_VERDICT
+    prompts, notes, fk = _review_with(tmp_path, _many(25), answer)
+    assert len(prompts) == model_runs and sum("+line11" in p for p in prompts) == 2
+    assert len(notes) == reviewed and _titles(fk) == ["✅ Approved: mr 5"] * reviewed
+    assert len([text for text, _ in fk.sent if "review failed" in text]) == (not reviewed)
+
+@responses.activate
+def test_limit_on_the_second_try_of_a_group_pauses_the_run(tmp_path):
+    left = [ClaudeLimit(None), RuntimeError("timed out")]
+    def answer(prompt):
+        if "+line11" in prompt:
+            raise left.pop()
+        return CLEAN_VERDICT
+    prompts, notes, fk = _review_with(tmp_path, _many(25), answer)
+    assert len(prompts) == 4 and notes == [] and len(fk.sent) == 1 and "paused" in fk.sent[0][0]

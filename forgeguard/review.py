@@ -466,9 +466,19 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.drop_cursor(f"failing:noreview:{pid}:{iid}:{sha}")
     state.save(cfg.state_path)  # a run that dies later must not post this again
 
+def _review_group(prompt: str, cfg: Config) -> dict:
+    # Tried once more at once: when one group fails, the next run pays for all of them again.
+    try:
+        return run_reviewer(prompt, cfg)
+    except ReviewLimit:
+        raise
+    except RuntimeError:
+        return run_reviewer(prompt, cfg)
+
 def _review_all(prompts: list[str], cfg: Config) -> list[dict]:
+    review = _review_group if len(prompts) > 1 else run_reviewer
     with ThreadPoolExecutor(max_workers=4) as pool:
-        runs = [pool.submit(run_reviewer, prompt, cfg) for prompt in prompts]
+        runs = [pool.submit(review, prompt, cfg) for prompt in prompts]
         wait(runs, return_when=FIRST_EXCEPTION)
         pool.shutdown(cancel_futures=True)  # after a failure the rest would be paid for nothing
     errors = [e for r in runs if not r.cancelled() and (e := r.exception())]
