@@ -341,17 +341,33 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
     clean, n = verdict["verdict"] == "clean", len(verdict.get("issues", []))
     _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, sha), cfg), bots)
+    after_merge = f"🔎 Reviewed after merge: {mr['title']}, " + ("no issues" if clean else f"{n} issue(s)")
     if mr.get("state") == "merged":
-        title = f"🔎 Reviewed after merge: {mr['title']}, " + ("no issues" if clean else f"{n} issue(s)")
+        title = after_merge
     elif clean:
         try:
-            # GitLab refuses this when there is a newer version, which gets its own review.
             gl.post(f"/projects/{pid}/merge_requests/{iid}/approve", sha=sha)
+            title = f"✅ Approved: {mr['title']}"
         except GitLabError:
-            pass
-        title = f"✅ Approved: {mr['title']}"
+            # Refused, mostly because someone merged or pushed while the review ran.
+            try:
+                now = gl.get(f"/projects/{pid}/merge_requests/{iid}")
+            except (GitLabError, requests.RequestException):
+                now = {}
+            if now.get("state") == "merged":
+                title = after_merge
+            elif now.get("sha", sha) != sha:
+                title = (f"✅ No issues in older commit {sha[:8]}: {mr['title']} — "
+                         f"the newer version gets its own review")
+            else:
+                title = f"✅ No issues: {mr['title']}"
     else:
         title = f"📝 Review: {mr['title']} — {n} issue(s)"
+        for bot in bots:  # any of our accounts may have approved an earlier version
+            try:
+                bot.post(f"/projects/{pid}/merge_requests/{iid}/unapprove")
+            except (GitLabError, requests.RequestException):
+                pass
     if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
         feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
                       f"add to forge-guard-usermap.json to enable @mentions")

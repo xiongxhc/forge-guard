@@ -1110,18 +1110,6 @@ def test_review_belongs_to_the_version_that_was_read(tmp_path):
     assert "head1" not in str(fk.posts)
     assert st.get_cursor("reviewed:7:5") == new
 
-@responses.activate
-def test_approval_refused_for_a_newer_version_is_not_an_error(tmp_path):
-    _one_mr([])
-    responses.post(NOTES, json={"id": 1})
-    responses.post(APPROVE, status=409, match=[matchers.urlencoded_params_matcher({"sha": "head1"})])
-    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
-    st = State.load(cfg.state_path)
-    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
-        out = run_review_tick(GitLab(cfg), st, FakeFeishu(), cfg)
-    assert (out["reviewed"], out["failed"]) == (1, 0)
-    assert st.get_cursor("reviewed:7:5") == "head1"
-
 def _mr(iid=5, sha="head1", **more):
     return {"iid": iid, "project_id": 7, "sha": sha, "title": f"mr {iid}", "description": "",
             "target_branch": "main", "author": {"username": "alice"}, "labels": [],
@@ -1635,3 +1623,36 @@ def test_change_without_files_is_skipped_in_silence(tmp_path):
     model.assert_not_called()
     assert _calls("POST", "/") == [] and fk.posts == [] and fk.sent == []
     assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@pytest.mark.parametrize("now, title", [
+    ({"json": _mr(sha="head2")},
+     "✅ No issues in older commit head1: mr 5 — the newer version gets its own review"),
+    ({"json": _merged()}, "🔎 Reviewed after merge: mr 5, no issues"),
+    ({"json": _mr()}, "✅ No issues: mr 5"),
+    ({"status": 502}, "✅ No issues: mr 5"),
+    ({"body": requests.ConnectionError("down")}, "✅ No issues: mr 5")])
+@responses.activate
+def test_refused_approval_is_not_announced_as_one(tmp_path, now, title):
+    _listed(opened=[_mr()]); _serve(5); responses.get(MR, **now)
+    responses.replace("POST", APPROVE, status=409,
+                      match=[matchers.urlencoded_params_matcher({"sha": "head1"})])
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        out = run_review_tick(GitLab(cfg), st, fk, cfg)
+    assert (out["reviewed"], out["failed"]) == (1, 0)
+    assert _titles(fk) == [title] and st.get_cursor("reviewed:7:5") == "head1"
+
+@responses.activate
+def test_version_with_issues_takes_back_an_earlier_approval(tmp_path):
+    # Any of the accounts may have given it; GitLab answers 404 to the others.
+    _listed(opened=[_mr()]); _serve(5)
+    for token, status in (("tok", 404), ("tok2", 201)):
+        responses.post(f"{MR}/unapprove", json={}, status=status,
+                       match=[matchers.header_matcher({"PRIVATE-TOKEN": token})])
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    bots = [GitLab(cfg), GitLab(cfg, token="tok2")]
+    with patch("forgeguard.review.run_claude", return_value=ISSUES):
+        out = run_review_tick(bots[0], State.load(cfg.state_path), FakeFeishu(), cfg, bots=bots)
+    assert (out["reviewed"], out["failed"]) == (1, 0)
+    assert [r.headers["PRIVATE-TOKEN"] for r in _calls("POST", "/unapprove")] == ["tok", "tok2"]

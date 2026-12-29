@@ -39,7 +39,8 @@ template.
   conventions, not just hunks — posts a single upserted review note (edited
   in place on re-review, never spammed) that names the commit it belongs to,
   approves clean MRs at exactly that commit (a visible signal
-  even though CE can't require it), and posts a Feishu summary with the MR
+  even though CE can't require it) and takes that back when a later version has
+  issues, and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
   positives before anything is posted. Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
