@@ -90,10 +90,17 @@ def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     except (GitLabError, requests.RequestException):
         return None
 
+def _one_line(path: str) -> str:
+    return " ".join(path.splitlines())  # a file name may hold a line break
+
+def _names(paths: list[str]) -> str:
+    more = f" and {len(paths) - 100} more" if len(paths) > 100 else ""
+    return ", ".join(map(_one_line, paths[:100])) + more
+
 def _named_diff(files: list) -> str:
     # GitLab's diffs do not say which file they belong to.
-    return "\n".join(f"--- {c.get('old_path') or path_of(c)}\n+++ {path_of(c)}\n{c.get('diff', '')}"
-                     for c in files)
+    return "\n".join(f"--- {_one_line(c.get('old_path') or path_of(c))}\n+++ {_one_line(path_of(c))}\n"
+                     f"{c.get('diff', '')}" for c in files)
 
 def _checklist(files: list) -> str:
     text = checklist_for(map(path_of, files))
@@ -136,8 +143,8 @@ class Context:
                     "at the MR head commit:")
             if omitted:
                 head += (f"\n[{len(omitted)} changed file(s) omitted for size: "
-                         + ", ".join(omitted[:10]) + "]")
-            parts.append("\n".join([head] + [f"\n==== {p} ====\n{c}" for p, c in contents.items()]))
+                         + ", ".join(map(_one_line, omitted[:10])) + "]")
+            parts.append("\n".join([head] + [f"\n==== {_one_line(p)} ====\n{c}" for p, c in contents.items()]))
         return "\n\n".join(parts) + "\n\n" if parts else ""
 
 def _fetch_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
@@ -496,7 +503,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
     # GitLab leaves the diff of a very large file empty, but its content can be read.
     readable = {path_of(c) for c in files if c.get("diff")
                 or path_of(c) in context.contents and not c.get("renamed_file")}
-    unread = ", ".join(path_of(c) for c in files if path_of(c) not in readable)
+    unread = _names([path_of(c) for c in files if path_of(c) not in readable])
     groups = group_files([c for c in files if path_of(c) in readable])
     if len(groups) == 1:
         groups = [files]
@@ -504,7 +511,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
     for group in groups:
         own = {path_of(c) for c in group}
         elsewhere = readable - own
-        others = ", ".join(path_of(c) for c in files if path_of(c) in elsewhere)
+        others = _names([path_of(c) for c in files if path_of(c) in elsewhere])
         prompts.append(PROMPT.format(
             title=mr["title"], target=mr["target_branch"],
             description=mr.get("description") or "", checklist=_checklist(group),
