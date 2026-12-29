@@ -2138,3 +2138,38 @@ def test_first_check_gets_the_checklist_of_the_changed_languages(tmp_path, path,
     else:
         assert "defects in particular" not in prompts[0]
     assert "\n\nMR title: mr 5\n" in prompts[0] and "\n\n\n" not in prompts[0].split("MR title")[0]
+
+def _two_files(tmp_path, *answers):
+    for path in ("src/app.py", "src/other.py"):
+        responses.get(f"{API}/projects/7/repository/files/{path.replace('/', '%2F')}/raw", body=f"all of {path}")
+    responses.get(f"{API}/projects/7/repository/files/.forgeguard.md/raw", body="Our rules.")
+    prompts, _, _ = _review_with(tmp_path, [
+        {"new_path": "src/app.py", "diff": ONE_LINE}, {"new_path": "src/other.py", "diff": "@@ -0,0 +1 @@\n+other = 2\n"}],
+        *answers)
+    assert len(_calls("GET", "/repository/files/src")) == 2             # each file is fetched once
+    return prompts
+
+@pytest.mark.parametrize("file", ["src/app.py", "app.py"])
+@responses.activate
+def test_second_check_gets_full_contents_of_flagged_files_only(tmp_path, file):
+    found = _issues((file, "first = 1"))
+    first, second = _two_files(tmp_path, found, found)
+    assert "==== src/app.py ====" in first and "==== src/other.py ====" in first
+    assert "+first = 1" in second and "+other = 2" in second and "Our rules." in second
+    assert "==== src/app.py ====\nall of src/app.py" in second and "==== src/other.py ====" not in second
+
+@responses.activate
+def test_second_check_gets_every_file_when_a_finding_names_an_unknown_file(tmp_path):
+    found = _issues(("src/app.py", "first = 1"), ("ghost.py", ""))
+    _, second = _two_files(tmp_path, found, found)
+    assert "==== src/app.py ====" in second and "==== src/other.py ====" in second
+
+def test_context_can_be_cut_down_to_some_files():
+    context = review.Context("The brief.", "The rules.", {"a.py": "A\n", "b.py": "B"}, ["big.py", "huge.py"])
+    assert context.render() == (
+        "The brief.\n\nThe rules.\n\nFull content of each changed file at the MR head commit:\n"
+        "[2 changed file(s) omitted for size: big.py, huge.py]\n\n==== a.py ====\nA\n\n\n==== b.py ====\nB\n\n")
+    assert context.render({"b.py", "big.py"}) == (
+        "The brief.\n\nThe rules.\n\nFull content of these changed files at the MR head commit:\n"
+        "[1 changed file(s) omitted for size: big.py]\n\n==== b.py ====\nB\n\n")
+    assert context.render(set()) == "The brief.\n\nThe rules.\n\n" and review.Context().render() == ""

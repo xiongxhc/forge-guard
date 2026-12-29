@@ -1,5 +1,6 @@
 from __future__ import annotations
 import json, os, re, shutil, subprocess, sys, tempfile
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
@@ -112,18 +113,45 @@ def _with_line(issue: dict, files: list) -> dict:
     file, line = found[0] if len(found) == 1 else (issue["file"], None)
     return {**issue, "file": file, "line": line}
 
-def _build_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
-                   brief: str | None = None) -> str:
-    parts = []
+def _flagged(files: list, issues: list) -> set[str] | None:
+    # The files the findings are about. None when one of them names no changed file.
+    meant = [_meant(files, i) for i in issues]
+    return {_path(c) for m in meant for c in m} if all(meant) else None
+
+@dataclass
+class Context:
+    """What a prompt carries besides the change itself."""
+    brief: str = ""
+    rules: str = ""
+    contents: dict[str, str] = field(default_factory=dict)
+    omitted: list[str] = field(default_factory=list)   # too large to include
+
+    def render(self, paths: set[str] | None = None) -> str:
+        """As prompt text, with the full contents of all changed files or only of these."""
+        contents = {p: c for p, c in self.contents.items() if paths is None or p in paths}
+        omitted = [p for p in self.omitted if paths is None or p in paths]
+        parts = [p for p in (self.brief, self.rules) if p]
+        if contents or omitted:
+            head = (f"Full content of {'each changed file' if paths is None else 'these changed files'} "
+                    "at the MR head commit:")
+            if omitted:
+                head += (f"\n[{len(omitted)} changed file(s) omitted for size: "
+                         + ", ".join(omitted[:10]) + "]")
+            parts.append("\n".join([head] + [f"\n==== {p} ====\n{c}" for p, c in contents.items()]))
+        return "\n\n".join(parts) + "\n\n" if parts else ""
+
+def _fetch_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
+                   brief: str | None = None) -> Context:
+    context = Context()
     if brief:
-        parts.append("Project brief (auto-generated from this codebase; the "
-                     "code outranks it where they disagree):\n" + brief)
+        context.brief = ("Project brief (auto-generated from this codebase; the "
+                         "code outranks it where they disagree):\n" + brief)
     for name in RULES_FILES:
         if rules := _fetch_raw(gl, pid, name, sha):
-            parts.append(f"Project review rules ({name} in the repo — apply "
-                         f"them when judging this change):\n{rules[:RULES_CAP]}")
+            context.rules = (f"Project review rules ({name} in the repo — apply "
+                             f"them when judging this change):\n{rules[:RULES_CAP]}")
             break
-    budget, blobs, omitted = cap, [], []
+    budget = cap
     for c in files:
         if c.get("deleted_file"):
             continue
@@ -132,17 +160,11 @@ def _build_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
         if content is None or "\x00" in content[:8192]:
             continue
         if (size := len(content.encode())) > FILE_CAP or size > budget:
-            omitted.append(path)
+            context.omitted.append(path)
             continue
         budget -= size
-        blobs.append(f"==== {path} ====\n{content}")
-    if blobs or omitted:
-        head = "Full content of each changed file at the MR head commit:"
-        if omitted:
-            head += (f"\n[{len(omitted)} changed file(s) omitted for size: "
-                     + ", ".join(omitted[:10]) + "]")
-        parts.append("\n".join([head] + ["\n" + b for b in blobs]))
-    return "\n\n".join(parts) + "\n\n" if parts else ""
+        context.contents[path] = content
+    return context
 
 _CRED_SEGMENTS = {"TOKEN", "SECRET", "KEY", "APIKEY", "PASSWORD", "PASSWD",
                   "CREDENTIAL", "CREDENTIALS", "PAT"}
@@ -533,19 +555,20 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
         # The diff spends the same budget: a big (labelled) diff
         # leaves less room for file content, so the total prompt
         # stays bounded instead of stacking both caps.
-        context = (_build_context(
+        context = (_fetch_context(
             gl, pid, sha, files, max(0, cfg.context_cap_bytes - size),
             brief=load_brief(cfg, project["path_with_namespace"]))
-            if cfg.review_mode == "files" else "")
+            if cfg.review_mode == "files" else Context())
         v = run_reviewer(PROMPT.format(
             title=mr["title"], target=mr["target_branch"],
             description=mr.get("description") or "", checklist=_checklist(files),
-            context=context, diff=_named_diff(files)), cfg)
+            context=context.render(), diff=_named_diff(files)), cfg)
         _clear_unknown_limit(state, cfg)
         if v["verdict"] != "clean" and v.get("issues"):
             v = run_reviewer(SKEPTIC_PROMPT.format(
                 issues=json.dumps(v["issues"], ensure_ascii=False),
-                context=context, diff=_named_diff(files)), cfg, final=True)
+                context=context.render(_flagged(files, v["issues"])),
+                diff=_named_diff(files)), cfg, final=True)
             _clear_unknown_limit(state, cfg)
         v = {**v, "issues": [_with_line(i, files) for i in v.get("issues", [])]}
         _render_note(v, project, sha, cfg)  # an incomplete answer fails here; once kept, it would fail for ever
