@@ -1431,7 +1431,7 @@ def test_oversized_merged_change_gets_one_message_and_no_note(tmp_path):
     outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(2)]
     assert [(o["merged_unreviewed"], o["skipped_large"]) for o in outs] == [(1, 0), (0, 0)]
     assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "too large" in str(fk.posts)
-    assert _calls("POST", "/notes") == []
+    assert _calls("POST", "/") == []
 
 def _refused(method, url, status, *tokens):
     for token in tokens:
@@ -1885,3 +1885,13 @@ def test_alert_is_given_up_after_a_day_of_refusals_but_not_of_silence(tmp_path, 
     fk.notify_post = works; run("2026-08-10T13:00:00Z")
     assert _titles(fk) == ([] if given_up else ["⚠️ Merged without review: mr 5"])
     assert not [k for k in st.d["cursors"] if k.startswith("failing:")]
+
+@pytest.mark.parametrize("listed, iid", [(_big_mr, 6), (_truncated_mr, 8)])
+@responses.activate
+def test_skipped_version_takes_back_an_earlier_approval(tmp_path, listed, iid):
+    listed(); responses.post(f"{API}/projects/7/merge_requests/{iid}/unapprove", json={})
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    bots = [GitLab(cfg), GitLab(cfg, token="tok2")]
+    out = run_review_tick(bots[0], State.load(cfg.state_path), FakeFeishu(), cfg, bots=bots)
+    assert (out["skipped_large"], out["failed"]) == (1, 0)
+    assert [r.headers["PRIVATE-TOKEN"] for r in _calls("POST", "/unapprove")] == ["tok", "tok2"]

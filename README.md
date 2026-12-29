@@ -40,7 +40,7 @@ template.
   in place on re-review, never spammed) that names the commit it belongs to,
   approves clean MRs at exactly that commit (a visible signal
   even though CE can't require it) and takes that back when a later version has
-  issues, and posts a Feishu summary with the MR
+  issues or is too large to review, and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
   positives before anything is posted. Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
@@ -80,7 +80,9 @@ to adapt it to Slack or plain webhooks.
   the projects whose protection it manages. Sweep and brief discovery use
   `membership=true`: an admin PAT does **not** make this an instance-wide
   inventory. Reconcile the selected projects with your expected coverage.
-  Extra tokens can be stacked via `FORGEGUARD_GITLAB_EXTRA_TOKENS`.
+  Extra tokens can be stacked via `FORGEGUARD_GITLAB_EXTRA_TOKENS`. Use accounts
+  that only Forge Guard uses, never a person's: it takes back approvals given by
+  any of them.
 - A Feishu custom app (app ID + secret) with permission to post to a group
   chat.
 - For lane 3: the selected reviewer CLI logged in (`claude` by default, or

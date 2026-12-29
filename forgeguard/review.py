@@ -343,6 +343,14 @@ def _done(state: State, cfg: Config, mr: dict) -> bool:
     return (state.get_cursor(f"reviewed:{mr['project_id']}:{mr['iid']}") == mr["sha"]
             or _skip_reason(state, cfg, mr) is not None)
 
+def _unapprove(pid: int, iid: int, bots: list[GitLab]) -> None:
+    # Any of our accounts may have approved an earlier version.
+    for bot in bots:
+        try:
+            bot.post(f"/projects/{pid}/merge_requests/{iid}/unapprove")
+        except (GitLabError, requests.RequestException):
+            pass
+
 def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
              sha: str, verdict: dict, bots: list[GitLab]) -> None:
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
@@ -370,11 +378,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
                 title = f"✅ No issues: {mr['title']}"
     else:
         title = f"📝 Review: {mr['title']} — {n} issue(s)"
-        for bot in bots:  # any of our accounts may have approved an earlier version
-            try:
-                bot.post(f"/projects/{pid}/merge_requests/{iid}/unapprove")
-            except (GitLabError, requests.RequestException):
-                pass
+        _unapprove(pid, iid, bots)
     if not feishu.open_id(author) and state.flag_once(f"usermap:{author}"):
         feishu.notify(f"ℹ️ no Feishu mapping for GitLab user '{author}' — "
                       f"add to forge-guard-usermap.json to enable @mentions")
@@ -424,7 +428,10 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     reason = ("truncated" if partial else "no changes" if not files
               else "too large" if size > cap else None)
     if reason:
-        if reason == "no changes" or mr.get("state") == "merged":
+        silent = reason == "no changes" or mr.get("state") == "merged"
+        if not silent:
+            _unapprove(pid, iid, bots)
+        if silent:
             pass  # nothing to say, or too late for a label or a split: the merged scan tells the author
         elif partial:
             # A review of a truncated payload reads like a verdict on the
