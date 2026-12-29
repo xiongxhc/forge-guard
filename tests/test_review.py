@@ -1138,8 +1138,8 @@ def _listed(opened=(), merged=()):
     responses.get(f"{API}/projects/7", json={
         "path_with_namespace": "g/app", "web_url": "https://gitlab.internal.example/g/app"})
 
-def _serve(iid, diff="+ hello"):
-    url = f"{API}/projects/7/merge_requests/{iid}"
+def _serve(iid, diff="+ hello", pid=7):
+    url = f"{API}/projects/{pid}/merge_requests/{iid}"
     responses.get(f"{url}/changes", json={"changes": [{"diff": diff}]})
     responses.get(f"{url}/notes", json=[], headers={"X-Next-Page": ""})
     responses.post(f"{url}/notes", json={"id": iid})
@@ -1489,19 +1489,29 @@ def test_reported_merge_is_not_paid_for_again_while_the_scan_is_held(tmp_path):
     assert [o["merged_unreviewed"] for o in outs] == [1, 0, 0]
     assert _titles(fk) == ["⚠️ Merged without review: mr 5"] and "timed out" in str(fk.posts)
 
+@pytest.mark.parametrize("failing", [CHANGES, f"{API}/projects/7"])
+@pytest.mark.parametrize("count, title", [
+    (1, "⚠️ Merged without review: mr 5"), (4, "⚠️ Merged without review: 4 MRs")])
 @responses.activate
-def test_change_that_always_fails_does_not_hold_the_scan_for_ever(tmp_path):
+def test_lasting_failure_does_not_hold_the_scan_for_ever(tmp_path, failing, count, title):
     cfg, st, fk = _scan(tmp_path)
     def listed(newest):
-        responses.reset(); _listed(merged=[_merged(6, at=newest), _merged(5)]); _serve(6)
-        responses.get(CHANGES, status=500)
+        responses.reset()
+        _listed(merged=[_merged(90, at=newest, project_id=8)] + [_merged(5 + i) for i in range(count)])
+        responses.get(f"{API}/projects/8", json={
+            "path_with_namespace": "g/other", "web_url": "https://gitlab.internal.example/g/other"})
+        _serve(90, pid=8)
+        if failing != CHANGES:
+            responses.replace("GET", failing, status=500)
+        for i in range(count):
+            responses.get(f"{API}/projects/7/merge_requests/{5 + i}/changes", status=500)
     with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
         listed("2026-08-08T11:00:00Z")
         run_review_tick(GitLab(cfg), st, fk, cfg)
         assert st.get_cursor("mr_updated_after:merged") == BASELINE and len(fk.posts) == 1
         listed("2026-08-08T13:00:00Z")               # a day behind the newest merge
         run_review_tick(GitLab(cfg), st, fk, cfg)
-    assert _titles(fk)[1:] == ["⚠️ Merged without review: mr 5"] and "GitLab 500" in str(fk.posts)
+    assert _titles(fk)[1:] == [title] and str(fk.posts[1]).count("GitLab 500") == count
     assert st.get_cursor("mr_updated_after:merged") == "2026-08-08T13:00:00Z"
 
 @pytest.mark.parametrize("usermap, rate", [
@@ -1517,3 +1527,35 @@ def test_failing_side_message_neither_repeats_nor_replaces_the_review_message(tm
         for _ in range(3):
             run_review_tick(GitLab(cfg), st, fk, cfg)
     assert model.call_count == 1 and _titles(fk) == ["🔎 Reviewed after merge: mr 5, no issues"]
+
+@responses.activate
+def test_change_that_never_answers_does_not_stop_the_run(tmp_path):
+    cfg, st, fk = _scan(tmp_path)
+    _listed(opened=[_mr(5), _mr(6)], merged=[_merged(8)]); _serve(6); _serve(8)
+    responses.get(CHANGES, body=requests.ReadTimeout("read timed out"))
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT):
+        outs = [run_review_tick(GitLab(cfg), st, fk, cfg) for _ in range(2)]
+    assert [(o["reviewed"], o["failed"]) for o in outs] == [(2, 1), (0, 1)]
+    assert len([t for t, _ in fk.sent if "review failed" in t]) == 1
+    assert st.get_cursor("mr_updated_after:merged") == MERGE
+
+@responses.activate
+def test_version_that_was_posted_is_not_reviewed_again(tmp_path):
+    # Listed twice (offset pagination), both times before a push the first read already saw.
+    _listed(opened=[_mr(), _mr()]); _serve(5)
+    responses.replace("GET", CHANGES, json={"sha": "head2", "changes": [{"diff": "+ hello"}]})
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    fk = FakeFeishu()
+    with patch("forgeguard.review.run_claude", return_value=CLEAN_VERDICT) as model:
+        run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
+    assert model.call_count == 1 and len(fk.posts) == 1
+
+@responses.activate
+def test_limit_between_the_two_checks_posts_nothing(tmp_path):
+    _listed(opened=[_mr()]); _serve(5)
+    cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json")))
+    st, fk = State.load(cfg.state_path), FakeFeishu()
+    with patch("forgeguard.review.run_claude", side_effect=[ISSUES, ClaudeLimit(None)]):
+        assert run_review_tick(GitLab(cfg), st, fk, cfg)["failed"] == 1
+    assert _calls("POST", "/notes") == [] and fk.posts == [] and "paused" in fk.sent[0][0]
+    assert not [k for k in st.d["cursors"] if k.startswith(("verdict:", "reviewed:"))]

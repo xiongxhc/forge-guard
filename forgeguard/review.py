@@ -368,6 +368,8 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     pid, iid = mr["project_id"], mr["iid"]
     changes = gl.get(f"/projects/{pid}/merge_requests/{iid}/changes")
     sha = changes.get("sha") or mr["sha"]  # someone may have pushed since the MR was listed
+    if state.get_cursor(f"reviewed:{pid}:{iid}") == sha:
+        return "reviewed"
     files = changes.get("changes", [])
     diff = "\n".join(c.get("diff", "") for c in files)
     # Truncation is only what GitLab itself marks (changes_count
@@ -539,7 +541,7 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                                   f"{waiting} MR(s) waiting will be reviewed then.", cfg))
                 merged_reviews = 0
                 break
-            except (RuntimeError, KeyError, GitLabError) as e:
+            except (RuntimeError, KeyError, GitLabError, requests.ReadTimeout) as e:
                 out["failed"] += 1
                 # Failure ≠ clean review: surface it once per MR head; the held
                 # cursor retries the review itself every tick.
@@ -634,8 +636,8 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
                 out["failed"] += 1
                 held = True
                 continue
-            if pid not in projects:
-                continue
+            if pid not in projects and not _temporary(e):
+                continue  # the project is gone for this account
             reason = rewrite_gitlab_links(f"{type(e).__name__}: {str(e)[:160]}", cfg)
         out["merged_unreviewed"] += 1
         # Flags are set only after the Feishu post succeeds, so a failed
@@ -652,7 +654,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             oid = feishu.open_id(username)
             who = ([{"tag": "at", "user_id": oid}] if oid
                    else [{"tag": "text", "text": f"@{username}"}])
-            path = projects[mr["project_id"]]["path_with_namespace"]
+            path = projects.get(mr["project_id"], {}).get("path_with_namespace", mr["project_id"])
             rows.append(who + [
                 {"tag": "text", "text": " "},
                 {"tag": "a", "text": f"{path}!{mr['iid']}",
