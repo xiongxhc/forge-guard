@@ -2060,7 +2060,9 @@ def test_only_the_second_check_may_answer_with_ten_findings(tmp_path):
 
 def _review_with(tmp_path, changes, *answers, raw=None, **env):
     # One open merge request with these changes. Gives the prompts, the posted notes and the chat.
-    # raw: GitLab's answer when it is asked for the raw diffs.
+    # raw: GitLab's answer when it is asked for the raw diffs, about the same version unless it says so.
+    if isinstance((raw or {}).get("json"), dict):
+        raw = {"json": {"sha": "head1", **raw["json"]}}
     cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), **env))
     _listed(opened=[_mr()]); _serve(5)
     responses.replace("GET", CHANGES, json={"changes": changes}, match=[matchers.query_param_matcher({})])
@@ -2408,12 +2410,16 @@ def _open_change(tmp_path, count):
     # One open merge request over several runs. Each run gives the prompts it paid for and its result.
     cfg, st, fk = _scan(tmp_path)
     st.save(cfg.state_path)
-    def run(answer, now="2026-08-07T12:00:00Z", merged=False, read=None, others_work=False, **mr):
+    def run(answer, now="2026-08-07T12:00:00Z", merged=False, read=None, others_work=False, raw=None, **mr):
         if others_work:
             st = State.load(cfg.state_path); st.set_cursor("model_worked", now); st.save(cfg.state_path)
         responses.reset(); _serve(5)
         _listed(merged=[_merged(**mr)]) if merged else _listed(opened=[_mr(**mr)])
         responses.replace("GET", CHANGES, json={"sha": read, "changes": _many(count)})
+        if raw:                                                      # and the usual answer has no diff at all
+            responses.replace("GET", CHANGES, match=[matchers.query_param_matcher({})],
+                              json={"changes": [_left_out(c["new_path"]) for c in _many(count)]})
+            responses.get(CHANGES, match=[matchers.query_param_matcher({"access_raw_diffs": "true"})], **raw)
         with _at(now), patch("forgeguard.review.run_claude", side_effect=answer) as model:
             out = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
         return [c.args[0] for c in model.call_args_list], out
@@ -2687,6 +2693,8 @@ def test_raw_diffs_are_not_asked_for_when_nothing_is_left_out(tmp_path, change):
 
 @pytest.mark.parametrize("raw", [
     {"json": {"sha": "head2", "changes": [{"new_path": "b.py", "diff": _line("bb")}]}},      # pushed in between
+    {"json": {"sha": None, "changes": [{"new_path": "b.py", "diff": _line("bb")}]}},         # nobody knows
+    {"json": None}, {"json": []}, {"json": {"changes": None}}, {"json": {"changes": ["b.py"]}},
     {"status": 500}, {"body": requests.ConnectionError("down")}, {"body": "no json"}, {"body": " " * 20_000_001}])
 @responses.activate
 def test_review_goes_on_without_the_raw_diffs(tmp_path, raw):
@@ -2708,6 +2716,8 @@ def test_filled_in_diffs_refuse_no_change_and_keep_every_prompt_small(tmp_path):
     read = {i for i in range(12) for p in prompts if f"+value{i:02}" in p}
     assert read == {0, 1, 2, 9, 10, 11}                              # what GitLab gave at once comes first
     assert "Not read, because the change is too large for one review: `a03.py`, `a04.py`" in notes[0]
+    left = "\nDiffs left out for size: " + ", ".join(f"a{i:02}.py" for i in range(3, 9)) + "\n"
+    assert sorted((left in p, "left out for size" in p) for p in prompts) == [(False, False), (True, True)]
     assert all((f"`{c['new_path']}`" in notes[0]) == (i not in read) for i, c in enumerate(first))
 
 @responses.activate
@@ -2725,8 +2735,8 @@ def test_new_file_is_read_by_its_diff_alone(tmp_path):
     assert "at the MR head commit (a new file is complete in its diff):\n" in prompts[0]
 
 @pytest.mark.parametrize("room, shown", [
-    (4, [2, 12, 0, 1]),                                         # the two findings first
-    (12, [2, 12, *range(10), 10]), (22, range(22)),             # then their groups, then the rest
+    (4, [2, 22, 0, 1]),                                         # the two findings first
+    (12, [*range(10), 22, 20]), (22, [*range(12), *range(20, 30)]),       # then their groups, then the rest
     (30, range(30))])
 @responses.activate
 def test_second_check_gets_the_diffs_around_the_findings_while_there_is_room(tmp_path, room, shown):
@@ -2735,7 +2745,7 @@ def test_second_check_gets_the_diffs_around_the_findings_while_there_is_room(tmp
     assert {len(d) for d in diffs.values()} == {1000}
     raw = {"changes": [{"new_path": f"{n}.py", "diff": diffs[n]} for n in names]}
     def answer(prompt):
-        found = _issues(*[(f"{n}.py", diffs[n][15:].strip()) for n in ("f02", "f12") if f"+{n} = " in prompt])
+        found = _issues(*[(f"{n}.py", diffs[n][15:].strip()) for n in ("f02", "f22") if f"+{n} = " in prompt])
         return found if found["issues"] else CLEAN_VERDICT
     prompts, notes, _ = _review_with(tmp_path, [_left_out(f"{n}.py") for n in names], answer,
                                      raw={"json": raw}, FORGEGUARD_DIFF_CAP=str(room * 1000))
@@ -2744,7 +2754,7 @@ def test_second_check_gets_the_diffs_around_the_findings_while_there_is_room(tmp
     hidden = [f"{n}.py" for i, n in enumerate(names) if i not in shown]
     said = f"Diffs left out for size: {', '.join(hidden)}\n"
     assert (said in second) == bool(hidden) and ("left out for size" in second) == bool(hidden)
-    assert all(f"+++ {n}.py\n" in second for n in names) and "f02.py:1" in notes[0] and "f12.py:1" in notes[0]
+    assert all(f"+++ {n}.py\n" in second for n in names) and "f02.py:1" in notes[0] and "f22.py:1" in notes[0]
 
 @responses.activate
 def test_diff_that_is_too_large_leaves_the_content(tmp_path):
@@ -2756,7 +2766,8 @@ def test_diff_that_is_too_large_leaves_the_content(tmp_path):
 
 @responses.activate
 def test_filled_in_diffs_take_their_room_from_the_contents(tmp_path):
-    # Diffs of 7s, contents of 9s: together never more than the limit for a prompt, 8,000 characters here.
+    # Diffs of 7s, contents of 9s: together never more than 4,000 characters here. All the diffs would
+    # have 4,280, but no prompt gets more than 2,000 of them, and the rest is for contents.
     paths = [f"a{i}.py" for i in range(5)]
     for path in paths:
         _raw(path, body="9" * 1500)
@@ -2764,9 +2775,9 @@ def test_filled_in_diffs_take_their_room_from_the_contents(tmp_path):
     prompts, _, _ = _review_with(
         tmp_path, [{"new_path": paths[0], "diff": "@@ -0,0 +1 @@\n+" + "7" * 480}, *map(_left_out, paths[1:])],
         _issues(("a0.py", "")), _issues(("ghost.py", "")), raw={"json": raw},
-        FORGEGUARD_DIFF_CAP="4000", FORGEGUARD_CONTEXT_CAP="8000")
-    assert len(prompts) == 2 and all(p.count("7") > 3000 for p in prompts) and prompts[0].count("9") >= 3000
-    assert all(p.count("7") + p.count("9") <= 8000 for p in prompts)
+        FORGEGUARD_DIFF_CAP="2000", FORGEGUARD_CONTEXT_CAP="4000")
+    assert len(prompts) == 2 and all(p.count("7") > 1400 and p.count("9") >= 1500 for p in prompts)
+    assert all(p.count("7") + p.count("9") <= 4000 for p in prompts)
 
 @pytest.mark.parametrize("flag", ["too_large", "collapsed"])
 @pytest.mark.parametrize("count", [3, 12])
@@ -2780,3 +2791,29 @@ def test_file_that_is_left_out_of_the_raw_answer_too_is_read_by_its_content_or_n
     assert sum("==== small.sql ====\nall of small.sql" in p for p in prompts) == 1
     assert "Not read, because diff and content are over the size limit: `big.sql`\n" in notes[0]
     assert "small.sql" not in notes[0]
+
+@responses.activate
+def test_path_that_comes_twice_keeps_both_diffs(tmp_path):
+    # A symbolic link that became a file is deleted and new at the same time.
+    gone, new = [{"old_path": "conf", "new_path": "conf", flag: True} for flag in ("deleted_file", "new_file")]
+    prompts, _, _ = _review_with(
+        tmp_path, [{"new_path": "a.py", "diff": ONE_LINE}, *[{**c, "diff": "", "collapsed": True} for c in (gone, new)]],
+        CLEAN_VERDICT, raw={"json": {"changes": [{**gone, "diff": "@@ -1 +0,0 @@\n-target\n"}, {**new, "diff": _line("text")}]}})
+    assert prompts[0].count("\n-target\n") == 1 and prompts[0].count("\n+text = 1\n") == 1
+
+@responses.activate
+def test_paid_answers_wait_for_the_raw_diffs_they_were_made_with(tmp_path):
+    run, _, kept = _open_change(tmp_path, 25)
+    good, bad = {"json": {"sha": "head1", "changes": _many(25)}}, {"status": 500}
+    assert len(run(_fails(SECOND), raw=good)[0]) == 3 + 2
+    asked, out = run(lambda prompt: ISSUES, SOON, raw=bad)
+    assert (asked, out["failed"]) == ([], 1) and kept() == ["trying:7:5"]        # as when GitLab fails elsewhere
+    asked, out = run(lambda prompt: ISSUES, "2026-08-07T12:11:00Z", raw=good)
+    assert (len(asked), out["reviewed"]) == (1, 1) and _is_second(asked[0])
+
+@responses.activate
+def test_change_whose_raw_diffs_never_come_is_reviewed_all_the_same(tmp_path):
+    run, _, _ = _open_change(tmp_path, 25)
+    assert len(run(_fails(SECOND), raw={"status": 500})[0]) == 2
+    asked, out = run(lambda prompt: ISSUES, SOON, raw={"status": 500})
+    assert (len(asked), out["reviewed"]) == (1, 1)

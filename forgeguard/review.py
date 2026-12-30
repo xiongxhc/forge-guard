@@ -49,7 +49,7 @@ Target branch: {target}
 Description:
 {description}
 
-{others}{context}Diff:
+{others}{hidden}{context}Diff:
 {diff}
 """
 
@@ -123,22 +123,27 @@ def _left_out(change: dict) -> bool:
     return not (change.get("diff") or change.get("generated_file")) and bool(
         change.get("collapsed") or change.get("too_large"))
 
-def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list) -> list:
+def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list, needed: bool) -> list:
     # In a change of some size GitLab leaves out the diffs of the remaining files. Asked for the raw
     # ones it gives them all. Without that answer the review goes on with what there is.
     if not any(map(_left_out, files)):
         return files
+    def key(c: dict) -> tuple:  # a link that became a file is there twice, deleted and new
+        return path_of(c), bool(c.get("deleted_file"))
     try:
         answer = json.loads(gl.get_bytes_bounded(f"/projects/{pid}/merge_requests/{iid}/changes",
                                                  RAW_CAP, access_raw_diffs="true") or "{}")
-    except (GitLabError, requests.RequestException, ValueError):
+        # After a push in between it is about another version, which gets its own review.
+        raw = {key(c): c for c in answer["changes"]} if answer["sha"] == sha else {}
+    except (GitLabError, requests.RequestException):
+        if needed:
+            raise  # answers that are paid for were given with these diffs: try again in the next run
         return files
-    if (answer.get("sha") or sha) != sha:
-        return files  # someone pushed in between, and that version gets its own review
-    raw = {path_of(c): c for c in answer.get("changes", [])}
+    except (ValueError, KeyError, TypeError, AttributeError):  # an answer of another form
+        return files
 
     def fill(c: dict) -> dict:
-        entry = raw.get(path_of(c))
+        entry = raw.get(key(c))
         if entry is None or not _left_out(c):
             return c
         diff = entry.get("diff") or ""
@@ -157,6 +162,11 @@ def _fitting(files: list, cap: int) -> set[str]:
             cap -= size
             fitting.add(path_of(c))
     return fitting
+
+def _hidden(files: list, shown: set[str]) -> str:
+    paths = [path_of(c) for c in files if path_of(c) not in shown]
+    return (f"Diffs left out for size: {_names(paths)}\n"
+            "Never call something missing or drop an issue because of that.\n\n") if paths else ""
 
 def _named_diff(files: list, shown: set[str]) -> str:
     # GitLab's diffs do not say which file they belong to.
@@ -620,9 +630,10 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
                     f"{others}\nTests for this part may be among them.\n"
                     + (f"Also changed, but without a diff to read: {unread}\n" if unread else "")
                     + "\n") if others else "",
+            hidden=_hidden(group, fitting),
             context=context.render(own if others else None), diff=_named_diff(group, fitting)))
     run = _run_with_retry if len(groups) > 1 else run_reviewer
-    trying = _trying(state, mr)
+    trying = _trying(state, mr) | {"filled": any("filled" in c for c in files)}
     answers = trying["answers"]
     keys = [hashlib.sha1(p.encode(errors="replace")).hexdigest() for p in prompts]
     missing = {key: p for key, p in zip(keys, prompts) if key not in answers}
@@ -644,10 +655,8 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
         meant = [c for i in found for c in _meant(files, i)]
         near = [c for group in groups if any(c in group for c in meant) for c in group]
         fitting = _fitting(meant + near + files, cap)
-        hidden = [path_of(c) for c in files if path_of(c) not in fitting]
         v = run(SKEPTIC_PROMPT.format(
-            hidden=(f"Diffs left out for size: {_names(hidden)}\n"
-                    "Never call something missing or drop an issue because of that.\n\n") if hidden else "",
+            hidden=_hidden(files, fitting),
             issues=json.dumps(found, ensure_ascii=False),
             context=context.render(_flagged(files, found)),
             diff=_named_diff(files, fitting)), cfg, final=True)
@@ -665,9 +674,9 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             "unread": {why: paths for why, paths in unread.items() if paths}}
 
 def _read(gl: GitLab, cfg: Config, project: dict, mr: dict, sha: str,
-          files: list) -> tuple[list, Context]:
+          files: list, needed: bool = False) -> tuple[list, Context]:
     # All that a review of this version reads: the changed files with their diffs, and the context.
-    files = _fill_in(gl, mr["project_id"], mr["iid"], sha, files)
+    files = _fill_in(gl, mr["project_id"], mr["iid"], sha, files, needed)
     if cfg.review_mode != "files":
         return files, Context()
     # The diff spends the same budget: a big (labelled) diff leaves less room for file content, so
@@ -762,8 +771,9 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     # failed post is retried without paying for the same review again.
     v = _finished(state, pid, iid, sha)
     if v is None:
-        files, context = _read(gl, cfg, project, mr, sha, files)
         version = {**mr, "sha": sha}
+        files, context = _read(gl, cfg, project, mr, sha, files,
+                               needed=_trying(state, version).get("filled", False))
         try:
             v = _judge(state, cfg, version, files, context)
         except RuntimeError as e:
