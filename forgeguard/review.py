@@ -1,12 +1,17 @@
 from __future__ import annotations
-import json, os, re, shutil, subprocess, sys, tempfile
+import hashlib, json, os, re, shutil, subprocess, sys, tempfile, threading
+from concurrent.futures import FIRST_EXCEPTION, ThreadPoolExecutor, wait
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import quote
 import requests
 from .brief import load_brief
+from .checklists import checklist_for
 from .config import Config
 from .gitlab import GitLab, GitLabError, rebase_url, rewrite_gitlab_links
+from .groups import group_files, path_of
+from .lines import find_line
 from .state import State
 
 MARKER = "<!-- forge-guard-review -->"
@@ -14,7 +19,7 @@ MARKER = "<!-- forge-guard-review -->"
 
 PROMPT = """You are reviewing a GitLab merge request for an internal team.
 Respond with ONLY a JSON object, no prose, matching:
-{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","note":"..."}}],"tests_opinion":"..."}}
+{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","quote":"the changed line the issue is about, copied exactly from the diff","note":"..."}}],"tests_opinion":"..."}}
 Rules:
 - Flag ONLY defects where you can state a concrete failure: wrong behavior,
   crash, data loss, security hole, or a specific maintenance trap. Each issue's
@@ -38,13 +43,13 @@ Rules:
 - verdict "issues" only if a high/medium issue survives the rules above, OR
   feature changes clearly lack test changes.
 - Be terse. Max 4 issues, most severe first.
-
+{checklist}
 MR title: {title}
 Target branch: {target}
 Description:
 {description}
 
-{context}Diff:
+{others}{hidden}{context}Diff:
 {diff}
 """
 
@@ -54,9 +59,16 @@ SKEPTIC_PROMPT = """You previously reviewed a merge request and reported these i
 Re-examine each against the material below as a skeptical senior engineer.
 KEEP an issue only if you can defend its concrete failure scenario; DROP
 anything that is a style preference, speculative, or that you cannot fully
-justify from the diff and provided context alone. Respond with ONLY the same
-JSON schema containing the surviving issues. If none survive and tests are
-adequate, verdict is "clean".
+justify from the diff and provided context alone. Then ask of
+each one: would its author change the code because of it? DROP it if not, for
+example when only an input that never occurs in practice triggers it, when a
+comment beside the code accepts it as a limit, or when nobody would notice the
+harm. A state that the changed code itself can reach does occur. Input
+from an attacker does occur, and no comment excuses a security hole or lost data.
+Respond with ONLY the same JSON schema containing the surviving issues, at most
+10, most severe first. Merge findings that describe the same defect. If none
+survive and tests are adequate, verdict is "clean". The summary is about the
+whole merge request.
 For CSP findings, judge the effective style-src/style-src-elem/style-src-attr
 policy, including style-src/default-src fallback. DROP 'unsafe-inline' findings
 based only on the token: an effective nonce/hash can make it ignored. KEEP only
@@ -64,16 +76,19 @@ a concrete security consequence supported by the supplied material, with
 remediation that preserves required styles without weakening security. Static
 review does not verify deployed headers or browser behavior; never claim a
 release is verified. Pre-existing issues outside the diff remain out of scope.
-{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","note":"..."}}],"tests_opinion":"..."}}
+{{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","quote":"the changed line the issue is about, copied exactly from the diff","note":"..."}}],"tests_opinion":"..."}}
 
-{context}Diff:
+{hidden}{context}Diff:
 {diff}
 """
 
 RULES_FILES = (".forgeguard.md", "CLAUDE.md")
 RULES_CAP = 16_000       # bytes of the rules file injected into the prompt
 FILE_CAP = 100_000       # per-file content cap in files mode
+RAW_CAP = 20_000_000     # bytes of GitLab's answer when it is asked for the raw diffs
 MERGED_REVIEWS = 5       # reviews of already merged MRs per run
+PAUSES = (5, 15, 60, 240)  # minutes until a failed review of the same version is tried again
+OUTAGE_PAUSE = 30        # the longest one while no other review works either
 
 def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     # Context is advisory: any fetch failure degrades the review to less
@@ -84,37 +99,157 @@ def _fetch_raw(gl: GitLab, pid: int, path: str, ref: str) -> str | None:
     except (GitLabError, requests.RequestException):
         return None
 
-def _build_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
-                   brief: str | None = None) -> str:
-    parts = []
+def _one_line(path: str) -> str:
+    return " ".join(path.splitlines())  # a file name may hold a line break
+
+def _code(name: str) -> str:
+    # A file name for the note. A backtick or a line break in it would end the code mark, and the
+    # rest would work as Markdown.
+    return f"`{_one_line(str(name)).replace('`', chr(39))}`"
+
+def _nothing_to_read(change: dict) -> bool:
+    # Only renamed or given another mode. A new file has another mode as well, and GitLab says when
+    # it left a diff out.
+    return bool(change.get("empty")) or not (
+        change.get("diff") or change.get("too_large") or change.get("collapsed")) and bool(
+        change.get("renamed_file")
+        or not change.get("new_file") and change.get("a_mode") != change.get("b_mode"))
+
+def _names(paths: list[str], most: int = 100) -> str:
+    more = f" and {len(paths) - most} more" if len(paths) > most else ""
+    return ", ".join(map(_one_line, paths[:most])) + more
+
+def _size(files: list) -> int:
+    return len("\n".join(c.get("diff", "") for c in files).encode())
+
+def _diff_cap(cfg: Config, mr: dict) -> int:
+    return cfg.diff_cap_full if cfg.full_review_label in (mr.get("labels") or []) else cfg.diff_cap_bytes
+
+def _left_out(change: dict) -> bool:
+    return not (change.get("diff") or change.get("generated_file")) and bool(
+        change.get("collapsed") or change.get("too_large"))
+
+def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list) -> list:
+    # In a change of some size GitLab leaves out the diffs of the remaining files. Asked for the raw
+    # ones it gives them all. Without that answer the review goes on with what there is.
+    if not any(map(_left_out, files)):
+        return files
+    def key(c: dict) -> tuple:  # a link that became a file is there twice, deleted and new
+        return path_of(c), bool(c.get("deleted_file"))
+    try:
+        answer = json.loads(gl.get_bytes_bounded(f"/projects/{pid}/merge_requests/{iid}/changes",
+                                                 RAW_CAP, access_raw_diffs="true") or "{}")
+        # After a push in between it is about another version, which gets its own review.
+        raw = {key(c): c for c in answer["changes"]} if answer["sha"] == sha else {}
+    except (GitLabError, requests.RequestException,
+            ValueError, KeyError, TypeError, AttributeError):  # these for an answer of another form
+        return files
+
+    def fill(c: dict) -> dict:
+        entry = raw.get(key(c))
+        if entry is None or not _left_out(c):
+            return c
+        diff = entry.get("diff") or ""
+        if _left_out(entry) or len(diff.encode()) > FILE_CAP:  # over a limit of GitLab, or ours
+            return {**c, "over": True}
+        if re.search(r"^@@ ", diff, re.MULTILINE):
+            return {**c, "diff": diff, "filled": True}
+        return {**c, "empty": True}  # only moved, or not a text
+    return [fill(c) for c in files]
+
+def _fitting(files: list, cap: int) -> set[str]:
+    # The files whose diffs fit into one prompt together, the first ones first.
+    fitting = set()
+    for c in files:
+        if path_of(c) not in fitting and (size := len(c.get("diff", "").encode())) <= cap:
+            cap -= size
+            fitting.add(path_of(c))
+    return fitting
+
+def _hidden(files: list, shown: set[str]) -> str:
+    paths = [path_of(c) for c in files if path_of(c) not in shown]
+    return (f"Diffs left out for size: {_names(paths)}\n"
+            "Never call something missing or drop an issue because of that.\n\n") if paths else ""
+
+def _named_diff(files: list, shown: set[str]) -> str:
+    # GitLab's diffs do not say which file they belong to.
+    return "\n".join(f"--- {_one_line(c.get('old_path') or path_of(c))}\n+++ {_one_line(path_of(c))}\n"
+                     f"{c.get('diff', '') if path_of(c) in shown else ''}" for c in files)
+
+def _checklist(files: list) -> str:
+    text = checklist_for(map(path_of, files))
+    return ("\nLook for these defects in particular. The rules above still decide what to report:\n"
+            f"{text}\n") if text else ""
+
+def _meant(files: list, issue: dict) -> list:
+    # The changed files a finding may be about: the reviewer sometimes shortens a path.
+    name = str(issue["file"])
+    return ([c for c in files if name and path_of(c) == name]
+            or [c for c in files if name and path_of(c).endswith(f"/{name}")])
+
+def _with_line(issue: dict, files: list) -> dict:
+    # Kept with the finding, because a review that is posted later has no diff any more.
+    meant, line = _meant(files, issue), None
+    if len(meant) == 1:  # a short name may fit several files
+        line = find_line(meant[0].get("diff", ""), str(issue.get("quote") or ""))
+    return {**issue, "file": path_of(meant[0]) if line else issue["file"], "line": line}
+
+def _flagged(files: list, issues: list) -> set[str] | None:
+    # The files the findings are about. None when one of them names no changed file.
+    meant = [_meant(files, i) for i in issues]
+    return {path_of(c) for m in meant for c in m} if all(meant) else None
+
+@dataclass
+class Context:
+    """What a prompt carries besides the change itself."""
+    brief: str = ""
+    rules: str = ""
+    contents: dict[str, str] = field(default_factory=dict)
+    omitted: list[str] = field(default_factory=list)   # too large to include
+    failed: list[str] = field(default_factory=list)    # GitLab did not give the content
+
+    def render(self, paths: set[str] | None = None) -> str:
+        """As prompt text, with the full contents of all changed files or only of these."""
+        contents = {p: c for p, c in self.contents.items() if paths is None or p in paths}
+        omitted = [p for p in self.omitted if paths is None or p in paths]
+        parts = [p for p in (self.brief, self.rules) if p]
+        if contents or omitted:
+            head = (f"Full content of {'each changed file' if paths is None else 'these changed files'} "
+                    "at the MR head commit (a new file is complete in its diff):")
+            if omitted:
+                head += (f"\n[{len(omitted)} changed file(s) omitted for size: "
+                         + ", ".join(map(_one_line, omitted[:10])) + "]")
+            parts.append("\n".join([head] + [f"\n==== {_one_line(p)} ====\n{c}" for p, c in contents.items()]))
+        return "\n\n".join(parts) + "\n\n" if parts else ""
+
+def _fetch_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
+                   brief: str | None = None) -> Context:
+    context = Context()
     if brief:
-        parts.append("Project brief (auto-generated from this codebase; the "
-                     "code outranks it where they disagree):\n" + brief)
+        context.brief = ("Project brief (auto-generated from this codebase; the "
+                         "code outranks it where they disagree):\n" + brief)
     for name in RULES_FILES:
         if rules := _fetch_raw(gl, pid, name, sha):
-            parts.append(f"Project review rules ({name} in the repo — apply "
-                         f"them when judging this change):\n{rules[:RULES_CAP]}")
+            context.rules = (f"Project review rules ({name} in the repo — apply "
+                             f"them when judging this change):\n{rules[:RULES_CAP]}")
             break
-    budget, blobs, omitted = cap, [], []
+    budget = cap
     for c in files:
-        if c.get("deleted_file"):
+        if c.get("deleted_file") or c.get("new_file") and c.get("diff"):
             continue
-        path = c.get("new_path") or c.get("old_path") or ""
+        path = path_of(c)
         content = _fetch_raw(gl, pid, path, sha)
-        if content is None or "\x00" in content[:8192]:
+        if content is None:
+            context.failed.append(path)
+            continue
+        if "\x00" in content[:8192]:
             continue
         if (size := len(content.encode())) > FILE_CAP or size > budget:
-            omitted.append(path)
+            context.omitted.append(path)
             continue
         budget -= size
-        blobs.append(f"==== {path} ====\n{content}")
-    if blobs or omitted:
-        head = "Full content of each changed file at the MR head commit:"
-        if omitted:
-            head += (f"\n[{len(omitted)} changed file(s) omitted for size: "
-                     + ", ".join(omitted[:10]) + "]")
-        parts.append("\n".join([head] + ["\n" + b for b in blobs]))
-    return "\n\n".join(parts) + "\n\n" if parts else ""
+        context.contents[path] = content
+    return context
 
 _CRED_SEGMENTS = {"TOKEN", "SECRET", "KEY", "APIKEY", "PASSWORD", "PASSWD",
                   "CREDENTIAL", "CREDENTIALS", "PAT"}
@@ -160,6 +295,7 @@ _LIMIT_TEXT = re.compile(r"(usage|session|weekly|rate) limit|hit your [^.\n]{0,3
 # rateLimitType, status). Module state on purpose: the tick reads it after a
 # review to warn before the limit is actually hit.
 RATE_LIMIT: dict = {}
+_RATE_LIMIT_LOCK = threading.Lock()  # reviews of one merge request run side by side
 
 VERDICT_SCHEMA = {
     "type": "object",
@@ -174,9 +310,10 @@ VERDICT_SCHEMA = {
                 "properties": {
                     "severity": {"type": "string", "enum": ["high", "medium", "low"]},
                     "file": {"type": "string"},
+                    "quote": {"type": "string"},
                     "note": {"type": "string"},
                 },
-                "required": ["severity", "file", "note"],
+                "required": ["severity", "file", "quote", "note"],
                 "additionalProperties": False,
             },
         },
@@ -185,6 +322,10 @@ VERDICT_SCHEMA = {
     "required": ["verdict", "summary", "issues", "tests_opinion"],
     "additionalProperties": False,
 }
+# The second check may keep the findings of several first ones.
+FINAL_SCHEMA = {**VERDICT_SCHEMA, "properties": {
+    **VERDICT_SCHEMA["properties"],
+    "issues": {**VERDICT_SCHEMA["properties"]["issues"], "maxItems": 10}}}
 
 def fmt_reset(ts) -> str:
     if not ts:
@@ -218,8 +359,9 @@ def run_claude(prompt: str) -> dict:
         elif o.get("type") == "result":
             result = o
     if rate:
-        RATE_LIMIT.clear()
-        RATE_LIMIT.update(rate)
+        with _RATE_LIMIT_LOCK:
+            RATE_LIMIT.clear()
+            RATE_LIMIT.update(rate)
     rate = rate or {}
     text = str((result or {}).get("result") or "")
     failed = r.returncode != 0 or result is None or result.get("is_error")
@@ -236,11 +378,11 @@ def run_claude(prompt: str) -> dict:
     except (ValueError, json.JSONDecodeError) as e:
         raise RuntimeError(f"unparseable claude output: {text[:200]}") from e
 
-def run_codex(prompt: str, model: str) -> dict:
+def run_codex(prompt: str, model: str, final: bool = False) -> dict:
     with tempfile.TemporaryDirectory(prefix="forgeguard-codex-") as tmp:
         schema_path = Path(tmp) / "verdict-schema.json"
         output_path = Path(tmp) / "verdict.json"
-        schema_path.write_text(json.dumps(VERDICT_SCHEMA))
+        schema_path.write_text(json.dumps(FINAL_SCHEMA if final else VERDICT_SCHEMA))
         cmd = [_codex_binary(), "exec", "--model", model,
                "--config", 'model_reasoning_effort="high"',
                "--disable", "shell_tool", "--disable", "multi_agent",
@@ -275,12 +417,17 @@ def run_codex(prompt: str, model: str) -> dict:
             raise RuntimeError("inconsistent codex verdict and issues")
         return verdict
 
-def run_reviewer(prompt: str, cfg: Config) -> dict:
-    if cfg.review_provider == "codex":
-        return run_codex(prompt, cfg.review_model)
-    return run_claude(prompt)
+def run_reviewer(prompt: str, cfg: Config, final: bool = False) -> dict:
+    v = (run_codex(prompt, cfg.review_model, final) if cfg.review_provider == "codex"
+         else run_claude(prompt))
+    try:  # Claude answers without a schema. An incomplete answer that is kept would fail for ever.
+        v["verdict"], v["summary"], [(i["severity"], i["file"], i["note"]) for i in v.get("issues", [])]
+    except (KeyError, TypeError) as e:
+        raise RuntimeError(f"incomplete review: {type(e).__name__} {e}") from e
+    return v
 
-def _clear_unknown_limit(state: State, cfg: Config) -> None:
+def _model_worked(state: State, cfg: Config) -> None:
+    state.set_cursor("model_worked", datetime.now(timezone.utc).isoformat())
     provider = "Codex" if cfg.review_provider == "codex" else "Claude"
     state.clear_flags(f"limit:{provider}:", ":unknown")
 
@@ -324,10 +471,18 @@ def _upsert_note(gl: GitLab, pid: int, iid: int, body: str, bots: list[GitLab]) 
     if not _replace_note(gl, pid, iid, body, bots):
         gl.post(f"/projects/{pid}/merge_requests/{iid}/notes", body=_no_commands(body))
 
-def _render_note(v: dict, sha: str) -> str:
+def _render_note(v: dict, project: dict, sha: str, cfg: Config) -> str:
+    blob = rebase_url(f"{project['web_url']}/-/blob/{sha}/", cfg.gitlab_url)
     lines = [MARKER, f"**forge-guard review — {v['verdict']}**", "", v["summary"], ""]
     for i in v.get("issues", []):
-        lines.append(f"- **{i['severity']}** `{i['file']}` — {i['note']}")
+        place = _code(i["file"])
+        if line := i.get("line"):
+            place = f"[{_code(i['file'] + f':{line}')}]({blob}{quote(i['file'])}#L{line})"
+        lines.append(f"- **{i['severity']}** {place} — {i['note']}")
+    if v.get("more"):
+        lines += ["", "Only the ten most severe findings are listed."]
+    for why, paths in v.get("unread", {}).items():
+        lines += ["", f"Not read, because {why}: " + _names(list(map(_code, paths)), 10)]
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
@@ -361,7 +516,7 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
              sha: str, verdict: dict, bots: list[GitLab]) -> None:
     pid, iid, author = mr["project_id"], mr["iid"], mr["author"]["username"]
     clean, n = verdict["verdict"] == "clean", len(verdict.get("issues", []))
-    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, sha), cfg), bots)
+    _upsert_note(gl, pid, iid, rewrite_gitlab_links(_render_note(verdict, project, sha, cfg), cfg), bots)
     after_merge = f"🔎 Reviewed after merge: {mr['title']}, " + ("no issues" if clean else f"{n} issue(s)")
     if mr.get("state") == "merged":
         title = after_merge
@@ -406,6 +561,133 @@ def _publish(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: d
     state.drop_cursor(f"failing:noreview:{pid}:{iid}:{sha}")
     state.save(cfg.state_path)  # a run that dies later must not post this again
 
+def _run_with_retry(prompt: str, cfg: Config, final: bool = False) -> dict:
+    # For a change with several groups: among many calls one hiccup is likely.
+    try:
+        return run_reviewer(prompt, cfg, final)
+    except ReviewLimit:
+        raise
+    except RuntimeError:
+        return run_reviewer(prompt, cfg, final)
+
+def _review_all(run, prompts: dict[str, str], cfg: Config, answers: dict[str, dict]) -> None:
+    # Adds the answers. After a failure the next run asks for the rest.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        runs = {key: pool.submit(run, prompt, cfg) for key, prompt in prompts.items()}
+        wait(runs.values(), return_when=FIRST_EXCEPTION)
+        pool.shutdown(cancel_futures=True)
+    done = {key: r for key, r in runs.items() if not r.cancelled()}
+    answers.update({key: r.result() for key, r in done.items() if not r.exception()})
+    errors = [e for r in done.values() if (e := r.exception())]
+    if errors:
+        raise next((e for e in errors if isinstance(e, ReviewLimit)), errors[0])
+
+def _trying(state: State, mr: dict) -> dict:
+    # What there is of a version whose review is not finished: the answers so far, by their
+    # prompt, the last try, and the minutes to wait after it (0: it has not failed yet).
+    known = json.loads(state.get_cursor(f"trying:{mr['project_id']}:{mr['iid']}") or "{}")
+    return known if known.get("sha") == mr["sha"] else {
+        "sha": mr["sha"], "answers": {}, "pause": 0, "tried": datetime.now(timezone.utc).isoformat()}
+
+def _resting(state: State, mr: dict) -> bool:
+    trying = _trying(state, mr)
+    waited = datetime.now(timezone.utc) - _event_time(trying["tried"])
+    return waited < timedelta(minutes=trying["pause"])
+
+def _rest(state: State, mr: dict) -> None:
+    # Without another review that has worked since the last try, the model may be the problem, and
+    # nothing should wait long once it is back.
+    trying = _trying(state, mr)
+    worked = _event_time(state.get_cursor("model_worked"))
+    longer = min((p for p in PAUSES if p > trying["pause"]), default=PAUSES[-1])
+    if not worked or worked < _event_time(trying["tried"]):
+        longer = max(trying["pause"], min(longer, OUTAGE_PAUSE))
+    trying["pause"] = longer
+    trying["tried"] = datetime.now(timezone.utc).isoformat()
+    state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
+
+def _severity(issue: dict) -> int:
+    # An unknown word comes first, so that it is never the one that is left out.
+    return {"high": 1, "medium": 2, "low": 3}.get(str(issue["severity"]).lower(), 0)
+
+def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -> dict:
+    # Many files are read in groups. One second check then looks at all findings together.
+    # GitLab leaves the diff of a very large file empty, but its content can be read.
+    readable = {path_of(c) for c in files if c.get("diff")
+                or path_of(c) in context.contents and not _nothing_to_read(c)}
+    unread = _names([path_of(c) for c in files if path_of(c) not in readable])
+    groups = group_files([c for c in files if path_of(c) in readable])
+    if len(groups) == 1:
+        groups = [files]
+    prompts, shown, cap = [], set(), _diff_cap(cfg, mr)
+    for group in groups:
+        own = {path_of(c) for c in group}
+        fitting = _fitting(sorted(group, key=lambda c: "filled" in c), cap)
+        shown |= fitting
+        elsewhere = readable - own
+        others = _names([path_of(c) for c in files if path_of(c) in elsewhere])
+        prompts.append(PROMPT.format(
+            title=mr["title"], target=mr["target_branch"],
+            description=mr.get("description") or "", checklist=_checklist(group),
+            others=("Other files changed in this merge request, reviewed separately: "
+                    f"{others}\nTests for this part may be among them.\n"
+                    + (f"Also changed, but without a diff to read: {unread}\n" if unread else "")
+                    + "\n") if others else "",
+            hidden=_hidden(group, fitting),
+            context=context.render(own if others else None), diff=_named_diff(group, fitting)))
+    run = _run_with_retry if len(groups) > 1 else run_reviewer
+    trying = _trying(state, mr)
+    answers = trying["answers"]
+    keys = [hashlib.sha1(p.encode(errors="replace")).hexdigest() for p in prompts]
+    missing = {key: p for key, p in zip(keys, prompts) if key not in answers}
+    try:
+        _review_all(run, missing, cfg, answers)
+    finally:
+        state.set_cursor(f"trying:{mr['project_id']}:{mr['iid']}", json.dumps(trying))
+    if missing:
+        _model_worked(state, cfg)
+    parts = [answers[key] for key in keys]
+    v = parts[0] if len(parts) == 1 else {
+        "verdict": "clean" if all(p["verdict"] == "clean" for p in parts) else "issues",
+        "summary": " ".join(p["summary"] for p in parts)[:600],
+        "issues": [i for p in parts for i in p.get("issues", [])],
+        "tests_opinion": " ".join(p.get("tests_opinion", "") for p in parts)[:600]}
+    found = sorted(v.get("issues", []), key=_severity)
+    if v["verdict"] != "clean" and found:
+        # While there is room: the files with a finding, then their groups, then the rest.
+        meant = [c for i in found for c in _meant(files, i)]
+        near = [c for group in groups if any(c in group for c in meant) for c in group]
+        fitting = _fitting(meant + near + files, cap)
+        v = run(SKEPTIC_PROMPT.format(
+            hidden=_hidden(files, fitting),
+            issues=json.dumps(found, ensure_ascii=False),
+            context=context.render(_flagged(files, found)),
+            diff=_named_diff(files, fitting)), cfg, final=True)
+        _model_worked(state, cfg)
+    issues = sorted(v.get("issues", []), key=_severity)[:10]
+    unread = {why: [path_of(c) for c in files if not c.get("diff") and not _nothing_to_read(c)
+                    and c.get("over", False) == over and path_of(c) in paths] for why, over, paths in (
+        ("GitLab gives no diff and the content is over the size limit", False, context.omitted),
+        ("GitLab gives no diff and the content could not be fetched", False, context.failed),
+        ("diff and content are over the size limit", True, context.omitted),
+        ("the diff is over the size limit and the content could not be fetched", True, context.failed))}
+    unread["the change is too large for one review"] = [
+        path_of(c) for c in files if c.get("diff") and path_of(c) not in shown | context.contents.keys()]
+    return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10,
+            "unread": {why: paths for why, paths in unread.items() if paths}}
+
+def _read(gl: GitLab, cfg: Config, project: dict, mr: dict, sha: str,
+          files: list) -> tuple[list, Context]:
+    # All that a review of this version reads: the changed files with their diffs, and the context.
+    files = _fill_in(gl, mr["project_id"], mr["iid"], sha, files)
+    if cfg.review_mode != "files":
+        return files, Context()
+    # The diff spends the same budget: a big (labelled) diff leaves less room for file content, so
+    # every prompt stays bounded instead of stacking both caps.
+    room = cfg.context_cap_bytes - min(_size(files), _diff_cap(cfg, mr))
+    return files, _fetch_context(gl, mr["project_id"], sha, files, max(0, room),
+                                 brief=load_brief(cfg, project["path_with_namespace"]))
+
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:
     pid, iid = mr["project_id"], mr["iid"]
@@ -417,7 +699,6 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     if state.get_cursor(f"reviewed:{pid}:{iid}") == sha:
         return "reviewed"
     files = changes.get("changes", [])
-    diff = "\n".join(c.get("diff", "") for c in files)
     # Truncation is only what GitLab itself marks (changes_count
     # "N+" / overflow); that payload is a fragment, not the MR, so
     # it is never reviewed. A blank per-file diff alone is normal —
@@ -429,8 +710,7 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     coverage = f"{sum(1 for c in files if c.get('diff'))} of {len(files)}"
     mr_url = rebase_url(mr["web_url"], cfg.gitlab_url)
     full = cfg.full_review_label in (mr.get("labels") or [])
-    cap = cfg.diff_cap_full if full else cfg.diff_cap_bytes
-    size = len(diff.encode())
+    cap, size = _diff_cap(cfg, mr), _size(files)
     reason = ("truncated" if partial else "no changes" if not files
               else "too large" if size > cap else None)
     if reason:
@@ -494,25 +774,19 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     # failed post is retried without paying for the same review again.
     v = _finished(state, pid, iid, sha)
     if v is None:
-        # The diff spends the same budget: a big (labelled) diff
-        # leaves less room for file content, so the total prompt
-        # stays bounded instead of stacking both caps.
-        context = (_build_context(
-            gl, pid, sha, files, max(0, cfg.context_cap_bytes - size),
-            brief=load_brief(cfg, project["path_with_namespace"]))
-            if cfg.review_mode == "files" else "")
-        v = run_reviewer(PROMPT.format(
-            title=mr["title"], target=mr["target_branch"],
-            description=mr.get("description") or "",
-            context=context, diff=diff), cfg)
-        _clear_unknown_limit(state, cfg)
-        if v["verdict"] != "clean" and v.get("issues"):
-            v = run_reviewer(SKEPTIC_PROMPT.format(
-                issues=json.dumps(v["issues"], ensure_ascii=False),
-                context=context, diff=diff), cfg)
-            _clear_unknown_limit(state, cfg)
-        _render_note(v, sha)  # an incomplete answer fails here; once kept, it would fail for ever
+        files, context = _read(gl, cfg, project, mr, sha, files)
+        version = {**mr, "sha": sha}
+        try:
+            v = _judge(state, cfg, version, files, context)
+        except RuntimeError as e:
+            if not isinstance(e, ReviewLimit):  # that pauses all reviews
+                _rest(state, version)
+            raise
+        finally:
+            state.save(cfg.state_path)  # the answers so far are paid for
+        v["issues"] = [_with_line(i, files) for i in v["issues"]]
         state.set_cursor(f"verdict:{pid}:{iid}", json.dumps({"sha": sha, "verdict": v}))
+        state.drop_cursor(f"trying:{pid}:{iid}")
         state.save(cfg.state_path)
     if cfg.review_provider == "claude":
         _warn_near_limit(state, feishu, cfg)
@@ -577,11 +851,18 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
     max_updated = cursor or ""
     projects: dict[int, dict] = {}
     merged_reviews = MERGED_REVIEWS
+    now, resting = datetime.now(timezone.utc), False
+    for key in [k for k in state.d["cursors"] if k.startswith("trying:")]:
+        if now - _event_time(json.loads(state.get_cursor(key))["tried"]) > timedelta(days=7):
+            state.drop_cursor(key)  # closed meanwhile, or out of reach
     try:
         for i, mr in enumerate(mrs):
             pid, iid, sha = mr["project_id"], mr["iid"], mr["sha"]
             try:
                 if not _done(state, cfg, mr):
+                    if _resting(state, mr):
+                        resting = True  # it failed a short while ago, and stays in the list
+                        continue
                     project = projects.setdefault(pid, gl.get(f"/projects/{pid}"))
                     if project["path_with_namespace"] in cfg.exclude:
                         continue
@@ -615,9 +896,9 @@ def run_review_tick(gl: GitLab, state: State, feishu, cfg: Config,
                            if mr.get("web_url") else f"{pid}!{iid}")
                     feishu.notify(rewrite_gitlab_links(
                         f"⚠️ review failed: {url} — {type(e).__name__}: "
-                        f"{str(e)[:160]} — will retry next tick", cfg), once=key)
+                        f"{str(e)[:160]} — will be tried again", cfg), once=key)
                 continue
-        if max_updated and out["failed"] == 0:
+        if max_updated and out["failed"] == 0 and not resting:
             state.set_cursor(cursor_key, max_updated)
         _check_merged_without_review(gl, state, feishu, cfg, cursor_key, out, bots, merged_reviews)
     finally:
@@ -663,8 +944,9 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
         # A failure may keep the scan in place for a day, counted from its first time: one
         # that lasts is reported in the end, a hiccup costs nothing however old the merge is.
         nonlocal held
-        since = state.get_cursor(f"failing:{key}") or max_updated
-        if max_updated_at - _event_time(since) >= timedelta(days=1):
+        now = datetime.now(timezone.utc)
+        since = state.get_cursor(f"failing:{key}") or now.isoformat()
+        if now - _event_time(since) >= timedelta(days=1):
             return False
         state.set_cursor(f"failing:{key}", since)
         held = True
@@ -712,6 +994,7 @@ def _check_merged_without_review(gl: GitLab, state: State, feishu, cfg: Config,
             # There will be no review. The reason is on record, so nothing is tried or paid
             # for again until the author has been told.
             state.drop_cursor(f"verdict:{pid}:{iid}")
+            state.drop_cursor(f"trying:{pid}:{iid}")
             state.drop_cursor(f"failing:{key}")
             state.set_cursor(f"skipped:{pid}:{iid}", json.dumps({
                 "sha": sha, "final": True,

@@ -33,16 +33,36 @@ template.
   machine). Polls open MRs targeting protected branches, runs a selectable
   CLI reviewer (`claude -p` by default, or `codex exec`) over the
   diff and MR description — in the default `files` mode also over the full
-  content of each changed file at the MR head plus the project's own review
+  content of each changed file at the MR head (a new file is complete in its
+  diff) plus the project's own review
   rules (`.forgeguard.md`, falling back to `CLAUDE.md`, fetched from the
   repo at that SHA), so the reviewer sees whole files and per-project
   conventions, not just hunks — posts a single upserted review note (edited
-  in place on re-review, never spammed) that names the commit it belongs to,
+  in place on re-review, never spammed) that names the commit it belongs to
+  and links each finding to its line (or names the file, when the line is not clear),
   approves clean MRs at exactly that commit (a visible signal
   even though CE can't require it) and takes that back when a later version has
   issues or is too large to review, and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
-  positives before anything is posted. Fail-closed visibility: a failed
+  positives before anything is posted, and findings that are true but that the
+  author would not change the code for. It gets the whole diff again (above the
+  size limit the files with a finding first), but full contents only of the
+  files with a finding. An MR with more than ten changed
+  files is reviewed in groups of up to ten related files (a controller, its
+  service, its mapper and their tests stay together), four groups at a time. The
+  second pass then judges all findings together, and the note keeps the ten
+  most severe. This takes one reviewer call per group instead of one per MR, and
+  there are at most twelve groups: above about 100 files they get larger instead.
+  When a group or the second pass over all groups fails, it is tried once more
+  before the review counts as failed. A failed review is tried again after 5
+  minutes, 15 minutes, 1 hour and then every 4 hours, until it works or a new
+  version comes. While no other review works either, the pause grows only to 30
+  minutes, so nothing waits long after an outage of the reviewer. Answers that
+  are already there are kept meanwhile, so only the missing ones are asked for
+  again. In a large MR GitLab leaves out the diffs of many files; they are asked
+  for once more as raw diffs. What still cannot be read, for example a file whose
+  content is over the size limit as well, is named in the note.
+  Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also
   when the MR was merged meanwhile), and
@@ -62,7 +82,8 @@ template.
   truncated, can no longer be read, or the review failed — the author gets
   one merged-without-review message with the reason. The state file keeps
   apart, per MR version, what was reviewed, what is reviewed but still
-  waiting to be posted, and what gets no review and why; no entry
+  waiting to be posted, what failed and is tried again later, and what gets
+  no review and why; no entry
   means nothing was done yet. The model subprocess runs with a
   credential-scrubbed environment (no `FORGEGUARD_*` or secret-shaped
   variables). Codex also runs without shell, multi-agent, web-search, or local
@@ -118,11 +139,11 @@ launchd/cron wrappers before the CLI runs.
 | `FORGEGUARD_REVIEW_PROVIDER` | no | `claude` | CLI used for MR reviews and weekly brief generation: `claude` or `codex`. Completed Feishu review cards show the actual reviewer as `review by <model>`. |
 | `FORGEGUARD_REVIEW_MODEL` | no | `gpt-5.6-sol` | Codex model for reviews and briefs; ignored when the provider is Claude. |
 | `FORGEGUARD_CODEX_BIN` | no | discovered from `PATH` | Optional absolute path to the Codex CLI. Codex reviews run at high reasoning with ephemeral sessions, read-only sandboxing, ignored user config/rules, disabled local-read tools, and a structured verdict schema. |
-| `FORGEGUARD_DIFF_CAP` | no | `300000` | Max diff size in bytes lane 3 will send to the reviewer; oversized MRs get a "too large for auto-review" note instead of a truncated, hallucination-prone review. |
+| `FORGEGUARD_DIFF_CAP` | no | `300000` | Max diff size in bytes lane 3 will send to the reviewer in one prompt. Diffs that GitLab leaves out at first do not count when the size of an MR is checked; oversized MRs get a "too large for auto-review" note instead of a truncated, hallucination-prone review. |
 | `FORGEGUARD_DIFF_CAP_FULL` | no | `1000000` | Hard cap for MRs carrying the full-review label (below). |
 | `FORGEGUARD_FULL_REVIEW_LABEL` | no | `forge-guard:full-review` | GitLab label an author adds to an oversized MR to request a review anyway, up to `FORGEGUARD_DIFF_CAP_FULL`. |
-| `FORGEGUARD_REVIEW_MODE` | no | `files` | Review context mode. `files`: the prompt carries, besides the diff, the full content of every changed file at the MR head SHA and the project's review-rules file (`.forgeguard.md` at the repo root, else `CLAUDE.md`; first 16 KB). `diff`: diff and MR description only (the pre-mode behavior). Context is advisory — any context fetch failure degrades that review to less context, never to no review. |
-| `FORGEGUARD_CONTEXT_CAP` | no | `600000` | Byte budget in `files` mode for fetched file contents. The diff spends the same budget, so a large (labelled) diff leaves less room for file content and the total prompt stays bounded. Files over 100 KB each, binary files, and files past the budget are listed as omitted in the prompt rather than silently dropped. |
+| `FORGEGUARD_REVIEW_MODE` | no | `files` | Review context mode. `files`: the prompt carries, besides the diff, the full content of every changed file at the MR head SHA (not of a new file, whose diff already is the whole file) and the project's review-rules file (`.forgeguard.md` at the repo root, else `CLAUDE.md`; first 16 KB). `diff`: diff and MR description only (the pre-mode behavior). Context is advisory — any context fetch failure degrades that review to less context, never to no review. |
+| `FORGEGUARD_CONTEXT_CAP` | no | `600000` | Byte budget in `files` mode for fetched file contents. The diff spends the same budget, so a large (labelled) diff leaves less room for file content and the total prompt stays bounded. Files over 100 KB each and files past the budget are listed as omitted in the prompt rather than silently dropped. The content of binary files is left out. |
 | `FORGEGUARD_BRIEF_DIR` | no | `~/.local/share/forge-guard/briefs` | Where the brief sweep stores per-project auto-generated review briefs, and where `files`-mode reviews look for one to inject. |
 | `FORGEGUARD_FOOTER` | no | `⚙️ auto-review is advisory` | Last line of every review card in Feishu. Set to your own wording (bilingual, a link to a policy page, …) or to an empty string to drop the line. |
 | `FORGEGUARD_LIMIT_WARN` | no | `0.95` | Utilization of the Claude usage window (0–1) at which the review lane posts a one-time Feishu warning with the window's reset time. Set above 1 to disable. Codex does not currently expose equivalent utilization telemetry here. |
@@ -135,6 +156,11 @@ the changed code and supplied context support a concrete security consequence.
 They account for directive fallback and effective nonce/hash policies rather
 than flagging every `unsafe-inline` token. A clean static review does not verify
 deployed headers, browser behavior, or release readiness.
+
+They also carry a short checklist of typical defects for each language that was
+changed: Java, TypeScript and React, SQL and mapper XML, Python. The checklists are
+adapted from [open-code-review](https://github.com/alibaba/open-code-review)
+(Apache-2.0, see `NOTICE`).
 
 In `files` mode the review prompt includes a rules file from the reviewed
 repo itself: `.forgeguard.md` at the repo root, or `CLAUDE.md` if that's
