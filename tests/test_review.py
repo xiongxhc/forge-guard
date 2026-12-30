@@ -2058,11 +2058,13 @@ def test_only_the_second_check_may_answer_with_ten_findings(tmp_path):
         run_review_tick(GitLab(cfg), State.load(cfg.state_path), FakeFeishu(), cfg)
     assert [call.args[2] for call in model.call_args_list] == [False, True]
 
-def _review_with(tmp_path, changes, *answers, **env):
+def _review_with(tmp_path, changes, *answers, raw=None, **env):
     # One open merge request with these changes. Gives the prompts, the posted notes and the chat.
+    # raw: GitLab's answer when it is asked for the raw diffs.
     cfg = load_config(dict(BASE, FORGEGUARD_STATE=str(tmp_path / "s.json"), **env))
     _listed(opened=[_mr()]); _serve(5)
-    responses.replace("GET", CHANGES, json={"changes": changes})
+    responses.replace("GET", CHANGES, json={"changes": changes}, match=[matchers.query_param_matcher({})])
+    responses.get(CHANGES, match=[matchers.query_param_matcher({"access_raw_diffs": "true"})], **(raw or {"status": 500}))
     fk = FakeFeishu()
     with patch("forgeguard.review.run_claude",
                side_effect=answers[0] if callable(answers[0]) else list(answers)) as model:
@@ -2651,3 +2653,57 @@ def test_pause_follows_what_the_other_reviews_do(tmp_path, others_work, tried):
     run, _, _ = _open_change(tmp_path, 1)
     assert tried == [m for m in range(0, 1000, 5)
                      if run(_fails("+line01"), _minute(m), others_work=others_work(m))[0]]
+
+def _left_out(path, flag="collapsed", **more):
+    return {"old_path": path, "new_path": path, "diff": "", flag: True, **more}
+
+def _line(name):
+    return f"@@ -0,0 +1 @@\n+{name} = 1\n"
+
+@responses.activate
+def test_diffs_that_gitlab_leaves_out_are_filled_in(tmp_path):
+    first = [{"new_path": "a.py", "diff": _line("aa")}, _left_out("b.py"), _left_out("c.py", "too_large"),
+             _left_out("gen.py", generated_file=True), _left_out("huge.py"), _left_out("moved.py", renamed_file=True),
+             _left_out("pic.png")]
+    raw = {"changes": [{"new_path": "a.py", "diff": "not used"}, {"new_path": "b.py", "diff": _line("bb")},
+                       {"new_path": "c.py", "diff": _line("cc")}, {"new_path": "gen.py", "diff": _line("gen")},
+                       {"new_path": "huge.py", "diff": "@@ -0,0 +1 @@\n+" + BIG}, {"new_path": "moved.py", "diff": ""},
+                       {"new_path": "pic.png", "diff": "Binary files a/pic.png and b/pic.png differ\n"}]}
+    for path in ("huge.py", "moved.py", "gen.py"):
+        _raw(path, body=BIG)
+    prompts, notes, _ = _review_with(tmp_path, first, CLEAN_VERDICT, raw={"json": raw})
+    assert all(f"+{name} = 1" in prompts[0] for name in ("aa", "bb", "cc"))
+    assert not any(text in prompts[0] for text in ("not used", "+gen = 1", "+zzz", "Binary files"))
+    assert len(_calls("GET", "access_raw_diffs=true")) == 1
+    assert "over the size limit: `gen.py`, `huge.py`\n" in notes[0]       # a moved file has nothing to read
+
+@pytest.mark.parametrize("change", [{"new_path": "b.png", "diff": ""}, _left_out("b.py", generated_file=True)])
+@responses.activate
+def test_raw_diffs_are_not_asked_for_when_nothing_is_left_out(tmp_path, change):
+    _review_with(tmp_path, [{"new_path": "a.py", "diff": ONE_LINE}, change], CLEAN_VERDICT)
+    assert _calls("GET", "access_raw_diffs") == []
+
+@pytest.mark.parametrize("raw", [
+    {"json": {"sha": "head2", "changes": [{"new_path": "b.py", "diff": _line("bb")}]}},      # pushed in between
+    {"status": 500}, {"body": requests.ConnectionError("down")}, {"body": "no json"}, {"body": " " * 20_000_001}])
+@responses.activate
+def test_review_goes_on_without_the_raw_diffs(tmp_path, raw):
+    prompts, notes, fk = _review_with(
+        tmp_path, [{"new_path": "a.py", "diff": _line("aa")}, _left_out("b.py")], CLEAN_VERDICT, raw=raw)
+    assert "+aa = 1" in prompts[0] and "+bb = 1" not in prompts[0]
+    assert "_Reviewed commit head1_" in notes[0] and _titles(fk) == ["✅ Approved: mr 5"]
+
+@responses.activate
+def test_filled_in_diffs_refuse_no_change_and_keep_every_prompt_small(tmp_path):
+    # 4 KB of diff may go into a prompt. The change has 1 KB, and 12 KB with what was left out.
+    def diff(i):
+        return f"@@ -0,0 +1 @@\n+value{i:02} = '{'z' * 950}'\n"
+    first = [_left_out(f"a{i:02}.py") for i in range(9)] + [{"new_path": "b.py", "diff": diff(9)}, _left_out("c.py"), _left_out("d.py")]
+    raw = [{"new_path": c["new_path"], "diff": diff(i)} for i, c in enumerate(first)]
+    prompts, notes, _ = _review_with(tmp_path, first, lambda prompt: CLEAN_VERDICT, raw={"json": {"changes": raw}},
+                                     FORGEGUARD_DIFF_CAP="4000")
+    assert len(prompts) == 2 and all(sum(len(diff(i)) for i in range(100) if f"+value{i:02}" in p) <= 4000 for p in prompts)
+    read = {i for i in range(12) for p in prompts if f"+value{i:02}" in p}
+    assert read == {0, 1, 2, 9, 10, 11}                              # what GitLab gave at once comes first
+    assert "Not read, because the change is too large for one review: `a03.py`, `a04.py`" in notes[0]
+    assert all((f"`{c['new_path']}`" in notes[0]) == (i not in read) for i, c in enumerate(first))

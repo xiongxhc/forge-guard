@@ -56,9 +56,9 @@ template.
   version comes. While no other review works either, the pause grows only to 30
   minutes, so nothing waits long after an outage of the reviewer. Answers that
   are already there are kept meanwhile, so only the missing ones are asked for
-  again. GitLab leaves the diff of a very large file empty; when its content is
-  over the size limit as well or cannot be fetched, the note names the file as
-  not read.
+  again. In a large MR GitLab leaves out the diffs of many files; they are asked
+  for once more as raw diffs. What still cannot be read, for example a file whose
+  content is over the size limit as well, is named in the note.
   Fail-closed visibility: a failed
   review fires a Feishu alert once per MR head (a finished review that could
   not be posted is posted on the next tick, without another model call, also
@@ -136,7 +136,7 @@ launchd/cron wrappers before the CLI runs.
 | `FORGEGUARD_REVIEW_PROVIDER` | no | `claude` | CLI used for MR reviews and weekly brief generation: `claude` or `codex`. Completed Feishu review cards show the actual reviewer as `review by <model>`. |
 | `FORGEGUARD_REVIEW_MODEL` | no | `gpt-5.6-sol` | Codex model for reviews and briefs; ignored when the provider is Claude. |
 | `FORGEGUARD_CODEX_BIN` | no | discovered from `PATH` | Optional absolute path to the Codex CLI. Codex reviews run at high reasoning with ephemeral sessions, read-only sandboxing, ignored user config/rules, disabled local-read tools, and a structured verdict schema. |
-| `FORGEGUARD_DIFF_CAP` | no | `300000` | Max diff size in bytes lane 3 will send to the reviewer; oversized MRs get a "too large for auto-review" note instead of a truncated, hallucination-prone review. |
+| `FORGEGUARD_DIFF_CAP` | no | `300000` | Max diff size in bytes lane 3 will send to the reviewer in one prompt. Diffs that GitLab leaves out at first do not count when the size of an MR is checked; oversized MRs get a "too large for auto-review" note instead of a truncated, hallucination-prone review. |
 | `FORGEGUARD_DIFF_CAP_FULL` | no | `1000000` | Hard cap for MRs carrying the full-review label (below). |
 | `FORGEGUARD_FULL_REVIEW_LABEL` | no | `forge-guard:full-review` | GitLab label an author adds to an oversized MR to request a review anyway, up to `FORGEGUARD_DIFF_CAP_FULL`. |
 | `FORGEGUARD_REVIEW_MODE` | no | `files` | Review context mode. `files`: the prompt carries, besides the diff, the full content of every changed file at the MR head SHA and the project's review-rules file (`.forgeguard.md` at the repo root, else `CLAUDE.md`; first 16 KB). `diff`: diff and MR description only (the pre-mode behavior). Context is advisory — any context fetch failure degrades that review to less context, never to no review. |

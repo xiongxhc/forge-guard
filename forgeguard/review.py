@@ -79,6 +79,7 @@ release is verified. Pre-existing issues outside the diff remain out of scope.
 RULES_FILES = (".forgeguard.md", "CLAUDE.md")
 RULES_CAP = 16_000       # bytes of the rules file injected into the prompt
 FILE_CAP = 100_000       # per-file content cap in files mode
+RAW_CAP = 20_000_000     # bytes of GitLab's answer when it is asked for the raw diffs
 MERGED_REVIEWS = 5       # reviews of already merged MRs per run
 PAUSES = (5, 15, 60, 240)  # minutes until a failed review of the same version is tried again
 OUTAGE_PAUSE = 30        # the longest one while no other review works either
@@ -111,10 +112,52 @@ def _names(paths: list[str], most: int = 100) -> str:
     more = f" and {len(paths) - most} more" if len(paths) > most else ""
     return ", ".join(map(_one_line, paths[:most])) + more
 
-def _named_diff(files: list) -> str:
+def _size(files: list) -> int:
+    return len("\n".join(c.get("diff", "") for c in files).encode())
+
+def _diff_cap(cfg: Config, mr: dict) -> int:
+    return cfg.diff_cap_full if cfg.full_review_label in (mr.get("labels") or []) else cfg.diff_cap_bytes
+
+def _left_out(change: dict) -> bool:
+    return not (change.get("diff") or change.get("generated_file")) and bool(
+        change.get("collapsed") or change.get("too_large"))
+
+def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list) -> list:
+    # In a change of some size GitLab leaves out the diffs of the remaining files. Asked for the raw
+    # ones it gives them all. Without that answer the review goes on with what there is.
+    if not any(map(_left_out, files)):
+        return files
+    try:
+        answer = json.loads(gl.get_bytes_bounded(f"/projects/{pid}/merge_requests/{iid}/changes",
+                                                 RAW_CAP, access_raw_diffs="true") or "{}")
+    except (GitLabError, requests.RequestException, ValueError):
+        return files
+    if (answer.get("sha") or sha) != sha:
+        return files  # someone pushed in between, and that version gets its own review
+    raw = {path_of(c): c.get("diff") or "" for c in answer.get("changes", [])}
+
+    def fill(c: dict) -> dict:
+        diff = raw.get(path_of(c))
+        if diff is None or not _left_out(c) or len(diff.encode()) > FILE_CAP:
+            return c
+        if re.search(r"^@@ ", diff, re.MULTILINE):
+            return {**c, "diff": diff, "filled": True}
+        return {**c, "collapsed": False, "too_large": False}  # only moved, or not a text
+    return [fill(c) for c in files]
+
+def _fitting(files: list, cap: int) -> set[str]:
+    # The files whose diffs fit into one prompt together, the first ones first.
+    fitting = set()
+    for c in files:
+        if (size := len(c.get("diff", "").encode())) <= cap:
+            cap -= size
+            fitting.add(path_of(c))
+    return fitting
+
+def _named_diff(files: list, shown: set[str]) -> str:
     # GitLab's diffs do not say which file they belong to.
     return "\n".join(f"--- {_one_line(c.get('old_path') or path_of(c))}\n+++ {_one_line(path_of(c))}\n"
-                     f"{c.get('diff', '')}" for c in files)
+                     f"{c.get('diff', '') if path_of(c) in shown else ''}" for c in files)
 
 def _checklist(files: list) -> str:
     text = checklist_for(map(path_of, files))
@@ -422,8 +465,7 @@ def _render_note(v: dict, project: dict, sha: str, cfg: Config) -> str:
     if v.get("more"):
         lines += ["", "Only the ten most severe findings are listed."]
     for why, paths in v.get("unread", {}).items():
-        lines += ["", f"Not read, because GitLab gives no diff and the content {why}: "
-                  + _names(list(map(_code, paths)), 10)]
+        lines += ["", f"Not read, because {why}: " + _names(list(map(_code, paths)), 10)]
     lines += ["", f"_Tests: {v.get('tests_opinion', '')}_", "", f"_Reviewed commit {sha[:8]}_"]
     return "\n".join(lines)
 
@@ -560,9 +602,11 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
     groups = group_files([c for c in files if path_of(c) in readable])
     if len(groups) == 1:
         groups = [files]
-    prompts = []
+    prompts, shown, cap = [], set(), _diff_cap(cfg, mr)
     for group in groups:
         own = {path_of(c) for c in group}
+        fitting = _fitting(sorted(group, key=lambda c: "filled" in c), cap)
+        shown |= fitting
         elsewhere = readable - own
         others = _names([path_of(c) for c in files if path_of(c) in elsewhere])
         prompts.append(PROMPT.format(
@@ -572,7 +616,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
                     f"{others}\nTests for this part may be among them.\n"
                     + (f"Also changed, but without a diff to read: {unread}\n" if unread else "")
                     + "\n") if others else "",
-            context=context.render(own if others else None), diff=_named_diff(group)))
+            context=context.render(own if others else None), diff=_named_diff(group, fitting)))
     run = _run_with_retry if len(groups) > 1 else run_reviewer
     trying = _trying(state, mr)
     answers = trying["answers"]
@@ -595,14 +639,29 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
         v = run(SKEPTIC_PROMPT.format(
             issues=json.dumps(found, ensure_ascii=False),
             context=context.render(_flagged(files, found)),
-            diff=_named_diff(files)), cfg, final=True)
+            diff=_named_diff(files, {path_of(c) for c in files})), cfg, final=True)
         _model_worked(state, cfg)
     issues = sorted(v.get("issues", []), key=_severity)[:10]
     no_diff = [path_of(c) for c in files if not c.get("diff") and not _nothing_to_read(c)]
-    unread = {why: [p for p in no_diff if p in paths] for why, paths in (
-        ("is over the size limit", context.omitted), ("could not be fetched", context.failed))}
+    unread = {f"GitLab gives no diff and the content {why}": [p for p in no_diff if p in paths]
+              for why, paths in (("is over the size limit", context.omitted),
+                                 ("could not be fetched", context.failed))}
+    unread["the change is too large for one review"] = [
+        path_of(c) for c in files if c.get("diff") and path_of(c) not in shown | context.contents.keys()]
     return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10,
             "unread": {why: paths for why, paths in unread.items() if paths}}
+
+def _read(gl: GitLab, cfg: Config, project: dict, mr: dict, sha: str,
+          files: list) -> tuple[list, Context]:
+    # All that a review of this version reads: the changed files with their diffs, and the context.
+    files = _fill_in(gl, mr["project_id"], mr["iid"], sha, files)
+    if cfg.review_mode != "files":
+        return files, Context()
+    # The diff spends the same budget: a big (labelled) diff leaves less room for file content, so
+    # every prompt stays bounded instead of stacking both caps.
+    room = cfg.context_cap_bytes - min(_size(files), _diff_cap(cfg, mr))
+    return files, _fetch_context(gl, mr["project_id"], sha, files, max(0, room),
+                                 brief=load_brief(cfg, project["path_with_namespace"]))
 
 def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr: dict,
                bots: list[GitLab]) -> str:
@@ -615,7 +674,6 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     if state.get_cursor(f"reviewed:{pid}:{iid}") == sha:
         return "reviewed"
     files = changes.get("changes", [])
-    diff = "\n".join(c.get("diff", "") for c in files)
     # Truncation is only what GitLab itself marks (changes_count
     # "N+" / overflow); that payload is a fragment, not the MR, so
     # it is never reviewed. A blank per-file diff alone is normal —
@@ -627,8 +685,7 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     coverage = f"{sum(1 for c in files if c.get('diff'))} of {len(files)}"
     mr_url = rebase_url(mr["web_url"], cfg.gitlab_url)
     full = cfg.full_review_label in (mr.get("labels") or [])
-    cap = cfg.diff_cap_full if full else cfg.diff_cap_bytes
-    size = len(diff.encode())
+    cap, size = _diff_cap(cfg, mr), _size(files)
     reason = ("truncated" if partial else "no changes" if not files
               else "too large" if size > cap else None)
     if reason:
@@ -692,13 +749,7 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     # failed post is retried without paying for the same review again.
     v = _finished(state, pid, iid, sha)
     if v is None:
-        # The diff spends the same budget: a big (labelled) diff
-        # leaves less room for file content, so the total prompt
-        # stays bounded instead of stacking both caps.
-        context = (_fetch_context(
-            gl, pid, sha, files, max(0, cfg.context_cap_bytes - size),
-            brief=load_brief(cfg, project["path_with_namespace"]))
-            if cfg.review_mode == "files" else Context())
+        files, context = _read(gl, cfg, project, mr, sha, files)
         version = {**mr, "sha": sha}
         try:
             v = _judge(state, cfg, version, files, context)
