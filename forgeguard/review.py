@@ -59,10 +59,15 @@ SKEPTIC_PROMPT = """You previously reviewed a merge request and reported these i
 Re-examine each against the material below as a skeptical senior engineer.
 KEEP an issue only if you can defend its concrete failure scenario; DROP
 anything that is a style preference, speculative, or that you cannot fully
-justify from the diff and provided context alone. Respond with ONLY the same
-JSON schema containing the surviving issues, at most 10, most severe first. Merge
-findings that describe the same defect. If none survive and tests are adequate,
-verdict is "clean". The summary is about the whole merge request.
+justify from the diff and provided context alone. Then ask of
+each one: would its author change the code because of it? DROP it if not, for
+example when only an input that never occurs in practice triggers it, when a
+comment beside the code accepts it as a limit, or when nobody would notice the
+harm. A state that the changed code itself can reach does occur.
+Respond with ONLY the same JSON schema containing the surviving issues, at most
+10, most severe first. Merge findings that describe the same defect. If none
+survive and tests are adequate, verdict is "clean". The summary is about the
+whole merge request.
 For CSP findings, judge the effective style-src/style-src-elem/style-src-attr
 policy, including style-src/default-src fallback. DROP 'unsafe-inline' findings
 based only on the token: an effective nonce/hash can make it ignored. KEEP only

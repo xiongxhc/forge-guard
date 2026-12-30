@@ -2810,3 +2810,10 @@ def test_change_is_reviewed_although_the_raw_diffs_stop_coming(tmp_path):
     asked, out = run(lambda prompt: ISSUES, SOON, raw={"status": 500})
     assert (len(asked), out["reviewed"]) == (3 + 1, 1)               # by the contents, so all are asked again
     assert sum("==== src/a01.py ====\nall of src/a01.py" in p for p in asked if not _is_second(p)) == 1
+
+def test_second_check_asks_whether_the_author_would_act_on_a_finding():
+    text = " ".join(review.SKEPTIC_PROMPT.split())
+    assert ("from the diff and provided context alone. Then ask of each one: would its author change the code because of "
+            "it? DROP it if not, for example when only an input that never occurs in practice triggers it, when a comment "
+            "beside the code accepts it as a limit, or when nobody would notice the harm. A state that the changed code "
+            "itself can reach does occur. Respond with ONLY the same JSON schema") in text
