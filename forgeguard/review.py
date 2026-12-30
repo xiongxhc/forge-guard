@@ -123,7 +123,7 @@ def _left_out(change: dict) -> bool:
     return not (change.get("diff") or change.get("generated_file")) and bool(
         change.get("collapsed") or change.get("too_large"))
 
-def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list, needed: bool) -> list:
+def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list) -> list:
     # In a change of some size GitLab leaves out the diffs of the remaining files. Asked for the raw
     # ones it gives them all. Without that answer the review goes on with what there is.
     if not any(map(_left_out, files)):
@@ -135,11 +135,8 @@ def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list, needed: bool
                                                  RAW_CAP, access_raw_diffs="true") or "{}")
         # After a push in between it is about another version, which gets its own review.
         raw = {key(c): c for c in answer["changes"]} if answer["sha"] == sha else {}
-    except (GitLabError, requests.RequestException):
-        if needed:
-            raise  # answers that are paid for were given with these diffs: try again in the next run
-        return files
-    except (ValueError, KeyError, TypeError, AttributeError):  # an answer of another form
+    except (GitLabError, requests.RequestException,
+            ValueError, KeyError, TypeError, AttributeError):  # these for an answer of another form
         return files
 
     def fill(c: dict) -> dict:
@@ -633,7 +630,7 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             hidden=_hidden(group, fitting),
             context=context.render(own if others else None), diff=_named_diff(group, fitting)))
     run = _run_with_retry if len(groups) > 1 else run_reviewer
-    trying = _trying(state, mr) | {"filled": any("filled" in c for c in files)}
+    trying = _trying(state, mr)
     answers = trying["answers"]
     keys = [hashlib.sha1(p.encode(errors="replace")).hexdigest() for p in prompts]
     missing = {key: p for key, p in zip(keys, prompts) if key not in answers}
@@ -674,9 +671,9 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             "unread": {why: paths for why, paths in unread.items() if paths}}
 
 def _read(gl: GitLab, cfg: Config, project: dict, mr: dict, sha: str,
-          files: list, needed: bool = False) -> tuple[list, Context]:
+          files: list) -> tuple[list, Context]:
     # All that a review of this version reads: the changed files with their diffs, and the context.
-    files = _fill_in(gl, mr["project_id"], mr["iid"], sha, files, needed)
+    files = _fill_in(gl, mr["project_id"], mr["iid"], sha, files)
     if cfg.review_mode != "files":
         return files, Context()
     # The diff spends the same budget: a big (labelled) diff leaves less room for file content, so
@@ -771,9 +768,8 @@ def _review_mr(gl: GitLab, state: State, feishu, cfg: Config, project: dict, mr:
     # failed post is retried without paying for the same review again.
     v = _finished(state, pid, iid, sha)
     if v is None:
+        files, context = _read(gl, cfg, project, mr, sha, files)
         version = {**mr, "sha": sha}
-        files, context = _read(gl, cfg, project, mr, sha, files,
-                               needed=_trying(state, version).get("filled", False))
         try:
             v = _judge(state, cfg, version, files, context)
         except RuntimeError as e:

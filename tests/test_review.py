@@ -2420,6 +2420,8 @@ def _open_change(tmp_path, count):
             responses.replace("GET", CHANGES, match=[matchers.query_param_matcher({})],
                               json={"changes": [_left_out(c["new_path"]) for c in _many(count)]})
             responses.get(CHANGES, match=[matchers.query_param_matcher({"access_raw_diffs": "true"})], **raw)
+            for c in _many(count):
+                _raw(c["new_path"], body=f"all of {c['new_path']}")
         with _at(now), patch("forgeguard.review.run_claude", side_effect=answer) as model:
             out = run_review_tick(GitLab(cfg), State.load(cfg.state_path), fk, cfg)
         return [c.args[0] for c in model.call_args_list], out
@@ -2802,18 +2804,9 @@ def test_path_that_comes_twice_keeps_both_diffs(tmp_path):
     assert prompts[0].count("\n-target\n") == 1 and prompts[0].count("\n+text = 1\n") == 1
 
 @responses.activate
-def test_paid_answers_wait_for_the_raw_diffs_they_were_made_with(tmp_path):
-    run, _, kept = _open_change(tmp_path, 25)
-    good, bad = {"json": {"sha": "head1", "changes": _many(25)}}, {"status": 500}
-    assert len(run(_fails(SECOND), raw=good)[0]) == 3 + 2
-    asked, out = run(lambda prompt: ISSUES, SOON, raw=bad)
-    assert (asked, out["failed"]) == ([], 1) and kept() == ["trying:7:5"]        # as when GitLab fails elsewhere
-    asked, out = run(lambda prompt: ISSUES, "2026-08-07T12:11:00Z", raw=good)
-    assert (len(asked), out["reviewed"]) == (1, 1) and _is_second(asked[0])
-
-@responses.activate
-def test_change_whose_raw_diffs_never_come_is_reviewed_all_the_same(tmp_path):
+def test_change_is_reviewed_although_the_raw_diffs_stop_coming(tmp_path):
     run, _, _ = _open_change(tmp_path, 25)
-    assert len(run(_fails(SECOND), raw={"status": 500})[0]) == 2
+    assert len(run(_fails(SECOND), raw={"json": {"sha": "head1", "changes": _many(25)}})[0]) == 3 + 2
     asked, out = run(lambda prompt: ISSUES, SOON, raw={"status": 500})
-    assert (len(asked), out["reviewed"]) == (1, 1)
+    assert (len(asked), out["reviewed"]) == (3 + 1, 1)               # by the contents, so all are asked again
+    assert sum("==== src/a01.py ====\nall of src/a01.py" in p for p in asked if not _is_second(p)) == 1
