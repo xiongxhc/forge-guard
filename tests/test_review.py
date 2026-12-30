@@ -2181,10 +2181,10 @@ def test_second_check_gets_every_file_when_a_finding_names_an_unknown_file(tmp_p
 def test_context_can_be_cut_down_to_some_files():
     context = review.Context("The brief.", "The rules.", {"a.py": "A\n", "b.py": "B"}, ["big.py", "huge.py"])
     assert context.render() == (
-        "The brief.\n\nThe rules.\n\nFull content of each changed file at the MR head commit:\n"
+        "The brief.\n\nThe rules.\n\nFull content of each changed file at the MR head commit (a new file is complete in its diff):\n"
         "[2 changed file(s) omitted for size: big.py, huge.py]\n\n==== a.py ====\nA\n\n\n==== b.py ====\nB\n\n")
     assert context.render({"b.py", "big.py"}) == (
-        "The brief.\n\nThe rules.\n\nFull content of these changed files at the MR head commit:\n"
+        "The brief.\n\nThe rules.\n\nFull content of these changed files at the MR head commit (a new file is complete in its diff):\n"
         "[1 changed file(s) omitted for size: big.py]\n\n==== b.py ====\nB\n\n")
     assert context.render(set()) == "The brief.\n\nThe rules.\n\n" and review.Context().render() == ""
 
@@ -2707,3 +2707,17 @@ def test_filled_in_diffs_refuse_no_change_and_keep_every_prompt_small(tmp_path):
     assert read == {0, 1, 2, 9, 10, 11}                              # what GitLab gave at once comes first
     assert "Not read, because the change is too large for one review: `a03.py`, `a04.py`" in notes[0]
     assert all((f"`{c['new_path']}`" in notes[0]) == (i not in read) for i, c in enumerate(first))
+
+@responses.activate
+def test_new_file_is_read_by_its_diff_alone(tmp_path):
+    # Its diff is the whole file. The room is left for a file that needs it.
+    for path in ("old.py", "blank.py"):
+        _raw(path, body=f"all of {path}" + "z" * 300)
+    prompts, _, _ = _review_with(tmp_path, [
+        {"new_path": "new.py", "diff": _line("fresh"), "new_file": True},
+        {"new_path": "old.py", "diff": _line("changed")}, {"new_path": "blank.py", "diff": "", "new_file": True}],
+        CLEAN_VERDICT, FORGEGUARD_CONTEXT_CAP="800")
+    assert "+fresh = 1" in prompts[0] and "==== new.py ====" not in prompts[0]
+    assert "all of old.py" in prompts[0] and "all of blank.py" in prompts[0]
+    assert _calls("GET", "new.py") == []
+    assert "at the MR head commit (a new file is complete in its diff):\n" in prompts[0]

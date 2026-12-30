@@ -198,7 +198,7 @@ class Context:
         parts = [p for p in (self.brief, self.rules) if p]
         if contents or omitted:
             head = (f"Full content of {'each changed file' if paths is None else 'these changed files'} "
-                    "at the MR head commit:")
+                    "at the MR head commit (a new file is complete in its diff):")
             if omitted:
                 head += (f"\n[{len(omitted)} changed file(s) omitted for size: "
                          + ", ".join(map(_one_line, omitted[:10])) + "]")
@@ -218,7 +218,7 @@ def _fetch_context(gl: GitLab, pid: int, sha: str, files: list, cap: int,
             break
     budget = cap
     for c in files:
-        if c.get("deleted_file"):
+        if c.get("deleted_file") or c.get("new_file") and c.get("diff"):
             continue
         path = path_of(c)
         content = _fetch_raw(gl, pid, path, sha)
