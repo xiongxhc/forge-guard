@@ -2753,3 +2753,17 @@ def test_diff_that_is_too_large_leaves_the_content(tmp_path):
     prompts, notes, _ = _review_with(tmp_path, [_left_out("read.py"), _left_out("lost.py")], CLEAN_VERDICT, raw={"json": raw})
     assert "==== read.py ====\nall of read.py" in prompts[0] and "read.py" not in notes[0]
     assert "\nNot read, because the diff is over the size limit and the content could not be fetched: `lost.py`\n" in notes[0]
+
+@responses.activate
+def test_filled_in_diffs_take_their_room_from_the_contents(tmp_path):
+    # Diffs of 7s, contents of 9s: together never more than the limit for a prompt, 8,000 characters here.
+    paths = [f"a{i}.py" for i in range(5)]
+    for path in paths:
+        _raw(path, body="9" * 1500)
+    raw = {"changes": [{"new_path": p, "diff": f"@@ -0,0 +1 @@\n+{'7' * 950}\n"} for p in paths]}
+    prompts, _, _ = _review_with(
+        tmp_path, [{"new_path": paths[0], "diff": "@@ -0,0 +1 @@\n+" + "7" * 480}, *map(_left_out, paths[1:])],
+        _issues(("a0.py", "")), _issues(("ghost.py", "")), raw={"json": raw},
+        FORGEGUARD_DIFF_CAP="4000", FORGEGUARD_CONTEXT_CAP="8000")
+    assert len(prompts) == 2 and all(p.count("7") > 3000 for p in prompts) and prompts[0].count("9") >= 3000
+    assert all(p.count("7") + p.count("9") <= 8000 for p in prompts)
