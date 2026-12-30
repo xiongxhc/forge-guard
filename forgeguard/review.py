@@ -63,7 +63,8 @@ justify from the diff and provided context alone. Then ask of
 each one: would its author change the code because of it? DROP it if not, for
 example when only an input that never occurs in practice triggers it, when a
 comment beside the code accepts it as a limit, or when nobody would notice the
-harm. A state that the changed code itself can reach does occur.
+harm. A state that the changed code itself can reach does occur. Input
+from an attacker does occur, and no comment excuses a security hole or lost data.
 Respond with ONLY the same JSON schema containing the surviving issues, at most
 10, most severe first. Merge findings that describe the same defect. If none
 survive and tests are adequate, verdict is "clean". The summary is about the
