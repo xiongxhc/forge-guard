@@ -2721,3 +2721,25 @@ def test_new_file_is_read_by_its_diff_alone(tmp_path):
     assert "all of old.py" in prompts[0] and "all of blank.py" in prompts[0]
     assert _calls("GET", "new.py") == []
     assert "at the MR head commit (a new file is complete in its diff):\n" in prompts[0]
+
+@pytest.mark.parametrize("room, shown", [
+    (4, [2, 12, 0, 1]),                                         # the two findings first
+    (12, [2, 12, *range(10), 10]), (22, range(22)),             # then their groups, then the rest
+    (30, range(30))])
+@responses.activate
+def test_second_check_gets_the_diffs_around_the_findings_while_there_is_room(tmp_path, room, shown):
+    names = [f"f{i:02}" for i in range(30)]
+    diffs = {n: f"@@ -0,0 +1 @@\n+{n} = '{'z' * 976}'\n" for n in names}         # 1,000 bytes each
+    assert {len(d) for d in diffs.values()} == {1000}
+    raw = {"changes": [{"new_path": f"{n}.py", "diff": diffs[n]} for n in names]}
+    def answer(prompt):
+        found = _issues(*[(f"{n}.py", diffs[n][15:].strip()) for n in ("f02", "f12") if f"+{n} = " in prompt])
+        return found if found["issues"] else CLEAN_VERDICT
+    prompts, notes, _ = _review_with(tmp_path, [_left_out(f"{n}.py") for n in names], answer,
+                                     raw={"json": raw}, FORGEGUARD_DIFF_CAP=str(room * 1000))
+    second, = filter(_is_second, prompts)
+    assert {i for i, n in enumerate(names) if f"+{n} = " in second} == set(shown)
+    hidden = [f"{n}.py" for i, n in enumerate(names) if i not in shown]
+    said = f"Diffs left out for size: {', '.join(hidden)}\n"
+    assert (said in second) == bool(hidden) and ("left out for size" in second) == bool(hidden)
+    assert all(f"+++ {n}.py\n" in second for n in names) and "f02.py:1" in notes[0] and "f12.py:1" in notes[0]

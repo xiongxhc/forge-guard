@@ -43,8 +43,9 @@ template.
   even though CE can't require it) and takes that back when a later version has
   issues or is too large to review, and posts a Feishu summary with the MR
   URL and head-commit URL. A skeptical second pass filters likely false
-  positives before anything is posted: it gets the whole diff again, but full
-  contents only of the files with a finding. An MR with more than ten changed
+  positives before anything is posted: it gets the whole diff again (above the
+  size limit the files with a finding first), but full contents only of the
+  files with a finding. An MR with more than ten changed
   files is reviewed in groups of up to ten related files (a controller, its
   service, its mapper and their tests stay together), four groups at a time. The
   second pass then judges all findings together, and the note keeps the ten

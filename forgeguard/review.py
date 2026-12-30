@@ -72,7 +72,7 @@ review does not verify deployed headers or browser behavior; never claim a
 release is verified. Pre-existing issues outside the diff remain out of scope.
 {{"verdict":"clean"|"issues","summary":"...","issues":[{{"severity":"high|medium|low","file":"...","quote":"the changed line the issue is about, copied exactly from the diff","note":"..."}}],"tests_opinion":"..."}}
 
-{context}Diff:
+{hidden}{context}Diff:
 {diff}
 """
 
@@ -149,7 +149,7 @@ def _fitting(files: list, cap: int) -> set[str]:
     # The files whose diffs fit into one prompt together, the first ones first.
     fitting = set()
     for c in files:
-        if (size := len(c.get("diff", "").encode())) <= cap:
+        if path_of(c) not in fitting and (size := len(c.get("diff", "").encode())) <= cap:
             cap -= size
             fitting.add(path_of(c))
     return fitting
@@ -636,10 +636,17 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
         "tests_opinion": " ".join(p.get("tests_opinion", "") for p in parts)[:600]}
     found = sorted(v.get("issues", []), key=_severity)
     if v["verdict"] != "clean" and found:
+        # While there is room: the files with a finding, then their groups, then the rest.
+        meant = [c for i in found for c in _meant(files, i)]
+        near = [c for group in groups if any(c in group for c in meant) for c in group]
+        fitting = _fitting(meant + near + files, cap)
+        hidden = [path_of(c) for c in files if path_of(c) not in fitting]
         v = run(SKEPTIC_PROMPT.format(
+            hidden=(f"Diffs left out for size: {_names(hidden)}\n"
+                    "Never call something missing or drop an issue because of that.\n\n") if hidden else "",
             issues=json.dumps(found, ensure_ascii=False),
             context=context.render(_flagged(files, found)),
-            diff=_named_diff(files, {path_of(c) for c in files})), cfg, final=True)
+            diff=_named_diff(files, fitting)), cfg, final=True)
         _model_worked(state, cfg)
     issues = sorted(v.get("issues", []), key=_severity)[:10]
     no_diff = [path_of(c) for c in files if not c.get("diff") and not _nothing_to_read(c)]
