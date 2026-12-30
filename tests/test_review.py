@@ -2675,7 +2675,9 @@ def test_diffs_that_gitlab_leaves_out_are_filled_in(tmp_path):
     assert all(f"+{name} = 1" in prompts[0] for name in ("aa", "bb", "cc"))
     assert not any(text in prompts[0] for text in ("not used", "+gen = 1", "+zzz", "Binary files"))
     assert len(_calls("GET", "access_raw_diffs=true")) == 1
-    assert "over the size limit: `gen.py`, `huge.py`\n" in notes[0]       # a moved file has nothing to read
+    assert [text for text in notes[0].splitlines() if text.startswith("Not read")] == [   # moved.py has nothing to read
+        "Not read, because GitLab gives no diff and the content is over the size limit: `gen.py`",
+        "Not read, because diff and content are over the size limit: `huge.py`"]
 
 @pytest.mark.parametrize("change", [{"new_path": "b.png", "diff": ""}, _left_out("b.py", generated_file=True)])
 @responses.activate
@@ -2743,3 +2745,11 @@ def test_second_check_gets_the_diffs_around_the_findings_while_there_is_room(tmp
     said = f"Diffs left out for size: {', '.join(hidden)}\n"
     assert (said in second) == bool(hidden) and ("left out for size" in second) == bool(hidden)
     assert all(f"+++ {n}.py\n" in second for n in names) and "f02.py:1" in notes[0] and "f12.py:1" in notes[0]
+
+@responses.activate
+def test_diff_that_is_too_large_leaves_the_content(tmp_path):
+    _raw("read.py", body="all of read.py"); _raw("lost.py", status=500)
+    raw = {"changes": [{"new_path": p, "diff": "@@ -0,0 +1 @@\n+" + BIG} for p in ("read.py", "lost.py")]}
+    prompts, notes, _ = _review_with(tmp_path, [_left_out("read.py"), _left_out("lost.py")], CLEAN_VERDICT, raw={"json": raw})
+    assert "==== read.py ====\nall of read.py" in prompts[0] and "read.py" not in notes[0]
+    assert "\nNot read, because the diff is over the size limit and the content could not be fetched: `lost.py`\n" in notes[0]

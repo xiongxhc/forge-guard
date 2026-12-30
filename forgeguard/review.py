@@ -104,7 +104,8 @@ def _code(name: str) -> str:
 def _nothing_to_read(change: dict) -> bool:
     # Only renamed or given another mode. A new file has another mode as well, and GitLab says when
     # it left a diff out.
-    return not (change.get("diff") or change.get("too_large") or change.get("collapsed")) and bool(
+    return bool(change.get("empty")) or not (
+        change.get("diff") or change.get("too_large") or change.get("collapsed")) and bool(
         change.get("renamed_file")
         or not change.get("new_file") and change.get("a_mode") != change.get("b_mode"))
 
@@ -138,11 +139,13 @@ def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list) -> list:
 
     def fill(c: dict) -> dict:
         diff = raw.get(path_of(c))
-        if diff is None or not _left_out(c) or len(diff.encode()) > FILE_CAP:
+        if diff is None or not _left_out(c):
             return c
+        if len(diff.encode()) > FILE_CAP:
+            return {**c, "over": True}
         if re.search(r"^@@ ", diff, re.MULTILINE):
             return {**c, "diff": diff, "filled": True}
-        return {**c, "collapsed": False, "too_large": False}  # only moved, or not a text
+        return {**c, "empty": True}  # only moved, or not a text
     return [fill(c) for c in files]
 
 def _fitting(files: list, cap: int) -> set[str]:
@@ -649,10 +652,12 @@ def _judge(state: State, cfg: Config, mr: dict, files: list, context: Context) -
             diff=_named_diff(files, fitting)), cfg, final=True)
         _model_worked(state, cfg)
     issues = sorted(v.get("issues", []), key=_severity)[:10]
-    no_diff = [path_of(c) for c in files if not c.get("diff") and not _nothing_to_read(c)]
-    unread = {f"GitLab gives no diff and the content {why}": [p for p in no_diff if p in paths]
-              for why, paths in (("is over the size limit", context.omitted),
-                                 ("could not be fetched", context.failed))}
+    unread = {why: [path_of(c) for c in files if not c.get("diff") and not _nothing_to_read(c)
+                    and c.get("over", False) == over and path_of(c) in paths] for why, over, paths in (
+        ("GitLab gives no diff and the content is over the size limit", False, context.omitted),
+        ("GitLab gives no diff and the content could not be fetched", False, context.failed),
+        ("diff and content are over the size limit", True, context.omitted),
+        ("the diff is over the size limit and the content could not be fetched", True, context.failed))}
     unread["the change is too large for one review"] = [
         path_of(c) for c in files if c.get("diff") and path_of(c) not in shown | context.contents.keys()]
     return {**v, "issues": issues, "more": len(found) > 10 and len(issues) == 10,
