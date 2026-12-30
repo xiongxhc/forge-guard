@@ -2767,3 +2767,16 @@ def test_filled_in_diffs_take_their_room_from_the_contents(tmp_path):
         FORGEGUARD_DIFF_CAP="4000", FORGEGUARD_CONTEXT_CAP="8000")
     assert len(prompts) == 2 and all(p.count("7") > 3000 for p in prompts) and prompts[0].count("9") >= 3000
     assert all(p.count("7") + p.count("9") <= 8000 for p in prompts)
+
+@pytest.mark.parametrize("flag", ["too_large", "collapsed"])
+@pytest.mark.parametrize("count", [3, 12])
+@responses.activate
+def test_file_that_is_left_out_of_the_raw_answer_too_is_read_by_its_content_or_named(tmp_path, flag, count):
+    # GitLab empties a diff over its hard limit also when it is asked for the raw ones.
+    _raw("small.sql", body="all of small.sql"); _raw("big.sql", body=BIG)
+    left = [_left_out(p, "too_large") for p in ("small.sql", "big.sql")]
+    prompts, notes, _ = _review_with(tmp_path, _many(count) + left, lambda prompt: CLEAN_VERDICT,
+                                     raw={"json": {"sha": "head1", "changes": _many(count) + [_left_out(c["new_path"], flag) for c in left]}})
+    assert sum("==== small.sql ====\nall of small.sql" in p for p in prompts) == 1
+    assert "Not read, because diff and content are over the size limit: `big.sql`\n" in notes[0]
+    assert "small.sql" not in notes[0]

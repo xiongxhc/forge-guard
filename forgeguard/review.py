@@ -135,13 +135,14 @@ def _fill_in(gl: GitLab, pid: int, iid: int, sha: str, files: list) -> list:
         return files
     if (answer.get("sha") or sha) != sha:
         return files  # someone pushed in between, and that version gets its own review
-    raw = {path_of(c): c.get("diff") or "" for c in answer.get("changes", [])}
+    raw = {path_of(c): c for c in answer.get("changes", [])}
 
     def fill(c: dict) -> dict:
-        diff = raw.get(path_of(c))
-        if diff is None or not _left_out(c):
+        entry = raw.get(path_of(c))
+        if entry is None or not _left_out(c):
             return c
-        if len(diff.encode()) > FILE_CAP:
+        diff = entry.get("diff") or ""
+        if _left_out(entry) or len(diff.encode()) > FILE_CAP:  # over a limit of GitLab, or ours
             return {**c, "over": True}
         if re.search(r"^@@ ", diff, re.MULTILINE):
             return {**c, "diff": diff, "filled": True}
